@@ -3,6 +3,7 @@ import cors from 'cors';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { db, ensureSeedUser, publicUser, STORAGE_DIR } from './db.js';
+import { canAccessRepo } from './access.js';
 import gitHttpRouter, { HAS_CUSTOM_JWT_SECRET, JWT_SECRET } from './gitHttp.js';
 import {
   branchExists,
@@ -92,6 +93,42 @@ function signToken(user) {
   });
 }
 
+function parseLabels(raw, fallbackPriority) {
+  try {
+    const parsed = JSON.parse(raw || '[]');
+    if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+  } catch {
+    // ignore malformed json
+  }
+  return fallbackPriority ? [fallbackPriority] : [];
+}
+
+function formatIssueRow(i) {
+  const number = i.number || i.id;
+  const labels = parseLabels(i.labels, i.priority);
+  return {
+    id: number,
+    dbId: i.id,
+    number,
+    title: i.title,
+    body: i.body || '',
+    description: i.body || '',
+    status: i.status,
+    author: i.author_username || i.author,
+    assignee: i.author_username || i.author,
+    priority: i.priority || 'Medium',
+    labels,
+    commentCount: Number(i.comment_count || 0),
+    milestone: 'v1.0',
+    openedAt: i.created_at,
+    createdAt: i.created_at,
+    closedAt: i.closed_at || null,
+    timeline: [
+      { id: `iss-${i.id}`, author: i.author_username || i.author, time: i.created_at, text: 'opened this issue' },
+    ],
+  };
+}
+
 function formatPrRow(p) {
   const number = p.number || p.id;
   const description = p.description || p.body || '';
@@ -129,11 +166,12 @@ function formatRepoRow(row) {
   const commits = getCommits(row.owner_username, row.name, row.default_branch, 20);
   const issuesRows = db
     .prepare(
-      `SELECT i.*, u.username AS author_username
+      `SELECT i.*, u.username AS author_username,
+              (SELECT COUNT(*) FROM issue_comments ic WHERE ic.issue_id = i.id) AS comment_count
        FROM issues i
        JOIN users u ON u.id = i.author_id
        WHERE i.repo_id = ?
-       ORDER BY i.id DESC`
+       ORDER BY COALESCE(i.number, i.id) DESC`
     )
     .all(row.id);
   const prRows = db
@@ -173,19 +211,7 @@ function formatRepoRow(row) {
     cloneUrl: `${PUBLIC_URL}/git/${row.owner_username}/${row.name}.git`,
     branches,
     commits,
-    issues: issuesRows.map((i) => ({
-      id: i.id,
-      title: i.title,
-      description: i.body,
-      status: i.status,
-      author: i.author_username,
-      assignee: i.author_username,
-      priority: i.priority,
-      labels: [i.priority],
-      milestone: 'v1.0',
-      openedAt: i.created_at,
-      timeline: [{ id: `iss-${i.id}`, author: i.author_username, time: i.created_at, text: 'opened this issue' }],
-    })),
+    issues: issuesRows.map(formatIssueRow),
     pullRequests: prRows.map(formatPrRow),
     protection: {
       requireReviews: false,
@@ -322,13 +348,14 @@ app.get('/api/repos', (req, res) => {
   const user = optionalAuth(req);
   const rows = db
     .prepare(
-      `SELECT r.*, u.username AS owner_username
+      `SELECT DISTINCT r.*, u.username AS owner_username
        FROM repositories r
        JOIN users u ON u.id = r.owner_id
-       WHERE r.visibility = 'public' OR r.owner_id = ?
+       LEFT JOIN collaborators c ON c.repo_id = r.id AND c.user_id = ?
+       WHERE r.visibility = 'public' OR r.owner_id = ? OR c.user_id IS NOT NULL
        ORDER BY r.id DESC`
     )
-    .all(user ? user.id : -1);
+    .all(user ? user.id : -1, user ? user.id : -1);
 
   res.json({ repos: rows.map(formatRepoRow) });
 });
@@ -392,27 +419,137 @@ function findRepoRow(owner, repo) {
     .get(sanitizeSegment(owner), sanitizeSegment(repo));
 }
 
-app.get('/api/repos/:owner/:repo', (req, res) => {
+function requireRepoAccess(req, res, requiredRole = 'read') {
   const row = findRepoRow(req.params.owner, req.params.repo);
-  if (!row) return res.status(404).json({ error: 'Repository not found' });
+  if (!row) {
+    res.status(404).json({ error: 'Repository not found' });
+    return null;
+  }
+  const user = req.user || optionalAuth(req);
+  if (!canAccessRepo(row, user, requiredRole)) {
+    if (!user) {
+      res.status(401).json({ error: 'Authentication required to access this repository.' });
+    } else {
+      res.status(403).json({ error: `You do not have ${requiredRole} access to this repository.` });
+    }
+    return null;
+  }
+  return row;
+}
+
+function requireRepoWrite(req, res) {
+  return requireRepoAccess(req, res, 'write');
+}
+
+function requireRepoAdmin(req, res) {
+  return requireRepoAccess(req, res, 'admin');
+}
+
+app.get('/api/repos/:owner/:repo', (req, res) => {
+  const row = requireRepoAccess(req, res, 'read');
+  if (!row) return;
   res.json({ repo: formatRepoRow(row) });
 });
 
+app.patch('/api/repos/:owner/:repo', requireAuth, (req, res) => {
+  const row = requireRepoAdmin(req, res);
+  if (!row) return;
+  const visibility =
+    req.body?.visibility === 'private' || req.body?.visibility === 'public'
+      ? req.body.visibility
+      : row.visibility;
+  const description =
+    typeof req.body?.description === 'string' ? req.body.description.trim() : row.description;
+  const defaultBranch =
+    typeof req.body?.defaultBranch === 'string' && req.body.defaultBranch.trim()
+      ? req.body.defaultBranch.trim()
+      : row.default_branch;
+
+  db.prepare(
+    'UPDATE repositories SET visibility = ?, description = ?, default_branch = ? WHERE id = ?'
+  ).run(visibility, description, defaultBranch, row.id);
+
+  const updated = findRepoRow(row.owner_username, row.name);
+  res.json({ repo: formatRepoRow(updated) });
+});
+
 app.delete('/api/repos/:owner/:repo', requireAuth, (req, res) => {
-  const row = findRepoRow(req.params.owner, req.params.repo);
-  if (!row) return res.status(404).json({ error: 'Repository not found' });
-  if (row.owner_id !== req.user.id) {
-    return res.status(403).json({ error: 'Only the repository owner can delete it.' });
-  }
+  const row = requireRepoAdmin(req, res);
+  if (!row) return;
   db.prepare('DELETE FROM repositories WHERE id = ?').run(row.id);
   deleteBareRepo(row.owner_username, row.name);
   res.json({ deleted: true });
 });
 
+// ─── Collaborators ─────────────────────────────────────────
+app.get('/api/repos/:owner/:repo/collaborators', (req, res) => {
+  const row = requireRepoAccess(req, res, 'read');
+  if (!row) return;
+  const collaborators = db
+    .prepare(
+      `SELECT c.id, c.role, c.created_at, u.id AS user_id, u.username, u.email
+       FROM collaborators c
+       JOIN users u ON u.id = c.user_id
+       WHERE c.repo_id = ?
+       ORDER BY c.id ASC`
+    )
+    .all(row.id);
+  res.json({ owner: row.owner_username, collaborators });
+});
+
+app.post('/api/repos/:owner/:repo/collaborators', requireAuth, (req, res) => {
+  const row = requireRepoAdmin(req, res);
+  if (!row) return;
+  const username = String(req.body?.username || '').trim().replace(/^@/, '').toLowerCase();
+  const role = ['read', 'write', 'admin'].includes(req.body?.role) ? req.body.role : 'read';
+  if (!username) return res.status(400).json({ error: 'Username is required' });
+
+  const targetUser = db.prepare('SELECT * FROM users WHERE username = ? OR email = ?').get(username, username);
+  if (!targetUser) {
+    return res.status(404).json({ error: `User "@${username}" was not found.` });
+  }
+  if (Number(targetUser.id) === Number(row.owner_id)) {
+    return res.status(400).json({ error: 'Repository owner already has full admin access.' });
+  }
+
+  db.prepare(
+    `INSERT INTO collaborators (repo_id, user_id, role)
+     VALUES (?, ?, ?)
+     ON CONFLICT(repo_id, user_id) DO UPDATE SET role = excluded.role`
+  ).run(row.id, targetUser.id, role);
+
+  const collaborators = db
+    .prepare(
+      `SELECT c.id, c.role, c.created_at, u.id AS user_id, u.username, u.email
+       FROM collaborators c JOIN users u ON u.id = c.user_id
+       WHERE c.repo_id = ? ORDER BY c.id ASC`
+    )
+    .all(row.id);
+  res.status(201).json({ collaborators });
+});
+
+app.delete('/api/repos/:owner/:repo/collaborators/:username', requireAuth, (req, res) => {
+  const row = requireRepoAdmin(req, res);
+  if (!row) return;
+  const username = String(req.params.username || '').trim().replace(/^@/, '').toLowerCase();
+  const targetUser = db.prepare('SELECT id FROM users WHERE username = ?').get(username);
+  if (!targetUser) return res.status(404).json({ error: `User "@${username}" not found` });
+
+  db.prepare('DELETE FROM collaborators WHERE repo_id = ? AND user_id = ?').run(row.id, targetUser.id);
+  const collaborators = db
+    .prepare(
+      `SELECT c.id, c.role, c.created_at, u.id AS user_id, u.username, u.email
+       FROM collaborators c JOIN users u ON u.id = c.user_id
+       WHERE c.repo_id = ? ORDER BY c.id ASC`
+    )
+    .all(row.id);
+  res.json({ collaborators });
+});
+
 // ─── Real Git Inspection Endpoints ─────────────────────────
 app.get('/api/repos/:owner/:repo/tree', (req, res) => {
-  const row = findRepoRow(req.params.owner, req.params.repo);
-  if (!row) return res.status(404).json({ error: 'Repository not found' });
+  const row = requireRepoAccess(req, res, 'read');
+  if (!row) return;
   try {
     const ref = String(req.query.ref || row.default_branch || 'main');
     const data = getTree(row.owner_username, row.name, ref);
@@ -423,8 +560,8 @@ app.get('/api/repos/:owner/:repo/tree', (req, res) => {
 });
 
 app.get('/api/repos/:owner/:repo/blob', (req, res) => {
-  const row = findRepoRow(req.params.owner, req.params.repo);
-  if (!row) return res.status(404).json({ error: 'Repository not found' });
+  const row = requireRepoAccess(req, res, 'read');
+  if (!row) return;
   const filePath = String(req.query.path || '');
   if (!filePath) return res.status(400).json({ error: 'Query param `path` is required' });
   try {
@@ -437,8 +574,8 @@ app.get('/api/repos/:owner/:repo/blob', (req, res) => {
 });
 
 app.get('/api/repos/:owner/:repo/commits', (req, res) => {
-  const row = findRepoRow(req.params.owner, req.params.repo);
-  if (!row) return res.status(404).json({ error: 'Repository not found' });
+  const row = requireRepoAccess(req, res, 'read');
+  if (!row) return;
   try {
     const ref = String(req.query.ref || row.default_branch || 'main');
     const commits = getCommits(row.owner_username, row.name, ref);
@@ -449,8 +586,8 @@ app.get('/api/repos/:owner/:repo/commits', (req, res) => {
 });
 
 app.get('/api/repos/:owner/:repo/branches', (req, res) => {
-  const row = findRepoRow(req.params.owner, req.params.repo);
-  if (!row) return res.status(404).json({ error: 'Repository not found' });
+  const row = requireRepoAccess(req, res, 'read');
+  if (!row) return;
   try {
     const branches = getBranches(row.owner_username, row.name, row.default_branch);
     res.json({ branches });
@@ -458,19 +595,6 @@ app.get('/api/repos/:owner/:repo/branches', (req, res) => {
     res.status(500).json({ error: err.message });
   }
 });
-
-function requireRepoWrite(req, res) {
-  const row = findRepoRow(req.params.owner, req.params.repo);
-  if (!row) {
-    res.status(404).json({ error: 'Repository not found' });
-    return null;
-  }
-  if (row.owner_id !== req.user.id) {
-    res.status(403).json({ error: 'You do not have write access to this repository.' });
-    return null;
-  }
-  return row;
-}
 
 app.post('/api/repos/:owner/:repo/branches', requireAuth, (req, res) => {
   const row = requireRepoWrite(req, res);
@@ -513,32 +637,124 @@ app.put('/api/repos/:owner/:repo/files', requireAuth, (req, res) => {
   }
 });
 
-// ─── Issues ────────────────────────────────────────────────
+// ─── Issues & Comments ─────────────────────────────────────
+function findIssueRow(repoId, numParam) {
+  const num = Number(numParam);
+  if (!Number.isFinite(num)) return null;
+  return db
+    .prepare(
+      `SELECT i.*, u.username AS author_username,
+              (SELECT COUNT(*) FROM issue_comments ic WHERE ic.issue_id = i.id) AS comment_count
+       FROM issues i JOIN users u ON u.id = i.author_id
+       WHERE i.repo_id = ? AND (i.number = ? OR i.id = ?)
+       ORDER BY CASE WHEN i.number = ? THEN 0 ELSE 1 END
+       LIMIT 1`
+    )
+    .get(repoId, num, num, num);
+}
+
 app.get('/api/repos/:owner/:repo/issues', (req, res) => {
-  const row = findRepoRow(req.params.owner, req.params.repo);
-  if (!row) return res.status(404).json({ error: 'Repository not found' });
+  const row = requireRepoAccess(req, res, 'read');
+  if (!row) return;
   const issues = db
     .prepare(
-      `SELECT i.*, u.username AS author
+      `SELECT i.*, u.username AS author_username,
+              (SELECT COUNT(*) FROM issue_comments ic WHERE ic.issue_id = i.id) AS comment_count
        FROM issues i JOIN users u ON u.id = i.author_id
-       WHERE i.repo_id = ? ORDER BY i.id DESC`
+       WHERE i.repo_id = ? ORDER BY COALESCE(i.number, i.id) DESC`
     )
     .all(row.id);
-  res.json({ issues });
+  res.json({ issues: issues.map(formatIssueRow) });
 });
 
 app.post('/api/repos/:owner/:repo/issues', requireAuth, (req, res) => {
-  const row = findRepoRow(req.params.owner, req.params.repo);
-  if (!row) return res.status(404).json({ error: 'Repository not found' });
+  const row = requireRepoAccess(req, res, 'read');
+  if (!row) return;
   const title = String(req.body?.title || '').trim();
   if (!title) return res.status(400).json({ error: 'Issue title is required' });
-  const body = String(req.body?.body || req.body?.description || '').trim();
+  const body = String(req.body?.body ?? req.body?.description ?? '').trim();
   const priority = String(req.body?.priority || 'Medium');
+  const labelsArr = Array.isArray(req.body?.labels)
+    ? req.body.labels.map((l) => String(l).trim()).filter(Boolean)
+    : [priority];
+  const nextNumRow = db
+    .prepare('SELECT COALESCE(MAX(number), 0) + 1 AS next_num FROM issues WHERE repo_id = ?')
+    .get(row.id);
+  const number = nextNumRow.next_num;
+
   const info = db
-    .prepare('INSERT INTO issues (repo_id, author_id, title, body, priority) VALUES (?, ?, ?, ?, ?)')
-    .run(row.id, req.user.id, title, body, priority);
-  const issue = db.prepare('SELECT * FROM issues WHERE id = ?').get(info.lastInsertRowid);
-  res.status(201).json({ issue: { ...issue, author: req.user.username } });
+    .prepare(
+      'INSERT INTO issues (repo_id, number, author_id, title, body, priority, labels) VALUES (?, ?, ?, ?, ?, ?, ?)'
+    )
+    .run(row.id, number, req.user.id, title, body, priority, JSON.stringify(labelsArr));
+  const issue = findIssueRow(row.id, number) || db.prepare('SELECT * FROM issues WHERE id = ?').get(info.lastInsertRowid);
+  res.status(201).json({ issue: formatIssueRow({ ...issue, author_username: req.user.username }) });
+});
+
+app.patch('/api/repos/:owner/:repo/issues/:number', requireAuth, (req, res) => {
+  const row = requireRepoAccess(req, res, 'read');
+  if (!row) return;
+  const issue = findIssueRow(row.id, req.params.number);
+  if (!issue) return res.status(404).json({ error: 'Issue not found' });
+
+  const isAuthor = Number(issue.author_id) === Number(req.user.id);
+  if (!isAuthor && !canAccessRepo(row, req.user, 'write')) {
+    return res.status(403).json({ error: 'Only the issue author or repo writers can update this issue.' });
+  }
+
+  const nextTitle = typeof req.body?.title === 'string' && req.body.title.trim() ? req.body.title.trim() : issue.title;
+  const nextBody = typeof req.body?.body === 'string' ? req.body.body : issue.body;
+  const nextStatus =
+    req.body?.status === 'open' || req.body?.status === 'closed' ? req.body.status : issue.status;
+  const nextLabels = Array.isArray(req.body?.labels)
+    ? JSON.stringify(req.body.labels.map((l) => String(l).trim()).filter(Boolean))
+    : issue.labels;
+  const closedAt = nextStatus === 'closed' ? issue.closed_at || new Date().toISOString() : null;
+
+  db.prepare(
+    'UPDATE issues SET title = ?, body = ?, status = ?, labels = ?, closed_at = ? WHERE id = ?'
+  ).run(nextTitle, nextBody, nextStatus, nextLabels, closedAt, issue.id);
+
+  const updated = findIssueRow(row.id, issue.number || issue.id);
+  res.json({ issue: formatIssueRow(updated) });
+});
+
+app.get('/api/repos/:owner/:repo/issues/:number/comments', (req, res) => {
+  const row = requireRepoAccess(req, res, 'read');
+  if (!row) return;
+  const issue = findIssueRow(row.id, req.params.number);
+  if (!issue) return res.status(404).json({ error: 'Issue not found' });
+
+  const comments = db
+    .prepare(
+      `SELECT ic.id, ic.body, ic.created_at, u.username AS author
+       FROM issue_comments ic JOIN users u ON u.id = ic.author_id
+       WHERE ic.issue_id = ? ORDER BY ic.id ASC`
+    )
+    .all(issue.id);
+  res.json({ comments });
+});
+
+app.post('/api/repos/:owner/:repo/issues/:number/comments', requireAuth, (req, res) => {
+  const row = requireRepoAccess(req, res, 'read');
+  if (!row) return;
+  const issue = findIssueRow(row.id, req.params.number);
+  if (!issue) return res.status(404).json({ error: 'Issue not found' });
+
+  const body = String(req.body?.body || '').trim();
+  if (!body) return res.status(400).json({ error: 'Comment body is required' });
+
+  const info = db
+    .prepare('INSERT INTO issue_comments (issue_id, author_id, body) VALUES (?, ?, ?)')
+    .run(issue.id, req.user.id, body);
+  const comment = db
+    .prepare(
+      `SELECT ic.id, ic.body, ic.created_at, u.username AS author
+       FROM issue_comments ic JOIN users u ON u.id = ic.author_id
+       WHERE ic.id = ?`
+    )
+    .get(info.lastInsertRowid);
+  res.status(201).json({ comment });
 });
 
 // ─── Pull Requests ─────────────────────────────────────────
@@ -558,8 +774,8 @@ function findPullRequestRow(repoId, numParam) {
 }
 
 app.get('/api/repos/:owner/:repo/pulls', (req, res) => {
-  const row = findRepoRow(req.params.owner, req.params.repo);
-  if (!row) return res.status(404).json({ error: 'Repository not found' });
+  const row = requireRepoAccess(req, res, 'read');
+  if (!row) return;
   const pulls = db
     .prepare(
       `SELECT p.*, u.username AS author_username
@@ -618,8 +834,8 @@ app.post('/api/repos/:owner/:repo/pulls', requireAuth, (req, res) => {
 });
 
 app.get('/api/repos/:owner/:repo/pulls/:number/diff', (req, res) => {
-  const row = findRepoRow(req.params.owner, req.params.repo);
-  if (!row) return res.status(404).json({ error: 'Repository not found' });
+  const row = requireRepoAccess(req, res, 'read');
+  if (!row) return;
   const pr = findPullRequestRow(row.id, req.params.number);
   if (!pr) return res.status(404).json({ error: 'Pull request not found' });
 
@@ -663,12 +879,33 @@ app.post('/api/repos/:owner/:repo/pulls/:number/merge', requireAuth, (req, res) 
        WHERE id = ?`
     ).run(result.commitHash, pr.id);
 
+    // PR Auto-Close Hook: close any open issues matching `closes|fixes|resolves #<num>`
+    const combinedText = `${pr.title || ''}\n${pr.description || ''}\n${pr.body || ''}`;
+    const refRegex = /(?:closes|fixes|resolves)\s+#(\d+)/gi;
+    const refs = new Set();
+    let match;
+    while ((match = refRegex.exec(combinedText)) !== null) {
+      refs.add(Number(match[1]));
+    }
+    const closedIssues = [];
+    for (const issueNum of refs) {
+      const upd = db
+        .prepare(
+          `UPDATE issues
+           SET status = 'closed', closed_at = datetime('now')
+           WHERE repo_id = ? AND status = 'open' AND (number = ? OR id = ?)`
+        )
+        .run(row.id, issueNum, issueNum);
+      if (upd.changes > 0) closedIssues.push(issueNum);
+    }
+
     const updatedPr = findPullRequestRow(row.id, pr.number || pr.id);
     res.status(200).json({
       merged: true,
       conflict: false,
       commitHash: result.commitHash,
       fullCommitHash: result.fullCommitHash,
+      closedIssues,
       pullRequest: formatPrRow(updatedPr),
     });
   } catch (err) {

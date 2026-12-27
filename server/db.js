@@ -42,14 +42,38 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS issues (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     repo_id INTEGER NOT NULL,
+    number INTEGER,
     author_id INTEGER NOT NULL,
     title TEXT NOT NULL,
     body TEXT DEFAULT '',
     status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open', 'closed')),
     priority TEXT NOT NULL DEFAULT 'Medium',
+    labels TEXT NOT NULL DEFAULT '[]',
     created_at TEXT DEFAULT (datetime('now')),
+    closed_at TEXT,
     FOREIGN KEY (repo_id) REFERENCES repositories(id) ON DELETE CASCADE,
     FOREIGN KEY (author_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS issue_comments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    issue_id INTEGER NOT NULL,
+    author_id INTEGER NOT NULL,
+    body TEXT NOT NULL,
+    created_at TEXT DEFAULT (datetime('now')),
+    FOREIGN KEY (issue_id) REFERENCES issues(id) ON DELETE CASCADE,
+    FOREIGN KEY (author_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS collaborators (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    role TEXT NOT NULL DEFAULT 'read' CHECK(role IN ('read', 'write', 'admin')),
+    created_at TEXT DEFAULT (datetime('now')),
+    UNIQUE(repo_id, user_id),
+    FOREIGN KEY (repo_id) REFERENCES repositories(id) ON DELETE CASCADE,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
   );
 
   CREATE TABLE IF NOT EXISTS pull_requests (
@@ -72,6 +96,19 @@ db.exec(`
 `);
 
 // Safe forward migrations for existing SQLite databases
+const issueColumns = new Set(db.prepare('PRAGMA table_info(issues)').all().map((c) => c.name));
+if (!issueColumns.has('number')) {
+  db.exec('ALTER TABLE issues ADD COLUMN number INTEGER');
+  db.exec('UPDATE issues SET number = id WHERE number IS NULL');
+}
+if (!issueColumns.has('labels')) {
+  db.exec("ALTER TABLE issues ADD COLUMN labels TEXT NOT NULL DEFAULT '[]'");
+}
+if (!issueColumns.has('closed_at')) {
+  db.exec('ALTER TABLE issues ADD COLUMN closed_at TEXT');
+}
+db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_issues_repo_number ON issues(repo_id, number)');
+
 const prColumns = new Set(db.prepare('PRAGMA table_info(pull_requests)').all().map((c) => c.name));
 if (!prColumns.has('number')) {
   db.exec('ALTER TABLE pull_requests ADD COLUMN number INTEGER');

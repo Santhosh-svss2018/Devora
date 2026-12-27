@@ -1,11 +1,26 @@
 {
   "name": "devora-cli",
   "version": "1.0.0",
-  "description": "Custom `dev` CLI for the DEVORA cloud repository platform",
+  "description": "Official CLI for DEVORA cloud Git hosting platform",
+  "license": "MIT",
   "type": "module",
   "bin": {
     "dev": "./bin/dev.js"
   },
+  "files": [
+    "bin/"
+  ],
+  "keywords": [
+    "git",
+    "cli",
+    "devora",
+    "repository"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Santhosh-svss2018/Devora.git"
+  },
+  "homepage": "https://devora-ashy-six.vercel.app",
   "dependencies": {
     "axios": "^1.7.9",
     "commander": "^12.1.0"

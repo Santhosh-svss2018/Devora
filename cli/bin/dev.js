@@ -8,7 +8,10 @@ import axios from 'axios';
 import { Command } from 'commander';
 
 const RC_PATH = path.join(os.homedir(), '.devorarc');
-const DEFAULT_URL = process.env.DEVORA_URL || process.env.DEVORA_SERVER || 'http://localhost:4000';
+const DEFAULT_URL =
+  process.env.DEVORA_URL ||
+  process.env.DEVORA_SERVER ||
+  'https://devora-production-29e8f9b6.up.railway.app';
 
 function normalizeUrl(url) {
   return String(url || DEFAULT_URL).trim().replace(/\/+$/, '');
@@ -73,7 +76,7 @@ const program = new Command();
 
 program
   .name('dev')
-  .description('DEVORA CLI — Code. Collaborate. Create.')
+  .description(`DEVORA CLI — Code. Collaborate. Create. (default server: ${DEFAULT_URL})`)
   .version('1.0.0');
 
 // 1. dev login

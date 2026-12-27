@@ -444,7 +444,38 @@ export function AppProvider({ children }) {
     );
   };
 
-  const updateRepoSettings = (owner, name, patch) => {
+  const updateRepoSettings = async (owner, name, patch) => {
+    const target = getRepo(owner, name);
+    if (target?.isLive) {
+      if (!authToken) {
+        showToast('Sign in to update repository settings', 'warning');
+        return { ok: false, error: 'Authentication required' };
+      }
+      try {
+        const res = await fetch(
+          apiUrl(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`),
+          {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json', ...authHeaders() },
+            body: JSON.stringify(patch),
+          }
+        );
+        const data = await res.json();
+        if (!res.ok) {
+          showToast(data.error || 'Could not update settings', 'danger');
+          return { ok: false, error: data.error || 'Update failed' };
+        }
+        const liveRepo = normalizeLiveRepo(data.repo);
+        setRepos((prev) =>
+          prev.map((r) => (r.owner === owner && r.name === name ? { ...r, ...liveRepo, ...patch } : r))
+        );
+        showToast('Repository settings saved');
+        return { ok: true, repo: liveRepo };
+      } catch {
+        return { ok: false, error: 'Network error while updating settings' };
+      }
+    }
+
     setRepos((prev) =>
       prev.map((r) => {
         if (r.owner !== owner || r.name !== name) return r;
@@ -456,7 +487,104 @@ export function AppProvider({ children }) {
       })
     );
     showToast('Repository settings saved');
+    return { ok: true };
   };
+
+  const fetchCollaborators = useCallback(
+    async (owner, name) => {
+      try {
+        const res = await fetch(
+          apiUrl(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/collaborators`),
+          { headers: authHeaders() }
+        );
+        const data = await res.json();
+        if (!res.ok) return { ok: false, error: data.error || 'Failed to load collaborators' };
+        return { ok: true, owner: data.owner, collaborators: data.collaborators || [] };
+      } catch {
+        return { ok: false, error: 'Network error loading collaborators' };
+      }
+    },
+    [authHeaders]
+  );
+
+  const addCollaborator = useCallback(
+    async (owner, name, username, role = 'read') => {
+      try {
+        const res = await fetch(
+          apiUrl(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/collaborators`),
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...authHeaders() },
+            body: JSON.stringify({ username, role }),
+          }
+        );
+        const data = await res.json();
+        if (!res.ok) return { ok: false, error: data.error || 'Could not add collaborator' };
+        showToast(`Added @${username} (${role})`);
+        return { ok: true, collaborators: data.collaborators || [] };
+      } catch {
+        return { ok: false, error: 'Network error adding collaborator' };
+      }
+    },
+    [authHeaders, showToast]
+  );
+
+  const removeCollaborator = useCallback(
+    async (owner, name, username) => {
+      try {
+        const res = await fetch(
+          apiUrl(
+            `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/collaborators/${encodeURIComponent(username)}`
+          ),
+          {
+            method: 'DELETE',
+            headers: authHeaders(),
+          }
+        );
+        const data = await res.json();
+        if (!res.ok) return { ok: false, error: data.error || 'Could not remove collaborator' };
+        showToast(`Removed @${username}`, 'warning');
+        return { ok: true, collaborators: data.collaborators || [] };
+      } catch {
+        return { ok: false, error: 'Network error removing collaborator' };
+      }
+    },
+    [authHeaders, showToast]
+  );
+
+  const fetchRepoIssues = useCallback(
+    async (owner, name) => {
+      try {
+        const res = await fetch(
+          apiUrl(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/issues`),
+          { headers: authHeaders() }
+        );
+        if (!res.ok) return null;
+        return await res.json();
+      } catch {
+        return null;
+      }
+    },
+    [authHeaders]
+  );
+
+  const fetchIssueComments = useCallback(
+    async (owner, name, issueNumber) => {
+      try {
+        const res = await fetch(
+          apiUrl(
+            `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/issues/${encodeURIComponent(issueNumber)}/comments`
+          ),
+          { headers: authHeaders() }
+        );
+        if (!res.ok) return null;
+        return await res.json();
+      } catch {
+        return null;
+      }
+    },
+    [authHeaders]
+  );
 
   const deleteRepo = async (owner, name) => {
     const target = getRepo(owner, name);
@@ -674,53 +802,107 @@ export function AppProvider({ children }) {
     showToast(`Deleted branch ${branchName}`, 'warning');
   };
 
-  const createIssue = (owner, name, { title, description, priority, milestone, labels }) => {
-    let createdId = 0;
+  const createIssue = async (owner, name, { title, description, priority, milestone, labels }) => {
     const target = getRepo(owner, name);
-    if (target?.isLive && authToken) {
-      fetch(apiUrl(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/issues`), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...authHeaders() },
-        body: JSON.stringify({ title, body: description, priority }),
-      }).catch(() => {});
+    const labelList = Array.isArray(labels) && labels.length ? labels : [priority || 'Medium'];
+
+    if (target?.isLive) {
+      if (!authToken) {
+        return { ok: false, error: 'Please sign in first to create issues.' };
+      }
+      try {
+        const res = await fetch(
+          apiUrl(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/issues`),
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...authHeaders() },
+            body: JSON.stringify({ title, body: description, priority, labels: labelList }),
+          }
+        );
+        const data = await res.json();
+        if (!res.ok) return { ok: false, error: data.error || 'Could not create issue' };
+        const created = data.issue;
+        setRepos((prev) =>
+          prev.map((r) =>
+            r.owner === owner && r.name === name
+              ? { ...r, issues: [created, ...r.issues.filter((i) => (i.number || i.id) !== (created.number || created.id))] }
+              : r
+          )
+        );
+        showToast(`Opened issue #${created.number || created.id}`);
+        return { ok: true, issue: created };
+      } catch {
+        return { ok: false, error: 'Network error while creating issue' };
+      }
     }
+
+    let createdIssue = null;
     setRepos((prev) =>
       prev.map((r) => {
         if (r.owner !== owner || r.name !== name) return r;
         const maxId = r.issues.reduce((m, i) => Math.max(m, i.id), 94);
-        createdId = maxId + 1;
-        const newIssue = {
-          id: createdId,
+        const nextId = maxId + 1;
+        createdIssue = {
+          id: nextId,
+          number: nextId,
           title,
+          body: description,
           description,
           status: 'open',
           author: currentUser.username,
           assignee: currentUser.username,
           priority: priority || 'Medium',
-          labels: labels?.length ? labels : [priority || 'Medium'],
+          labels: labelList,
+          commentCount: 0,
           milestone: milestone || 'v2.5',
           openedAt: 'just now',
           timeline: [
             { id: `ti-${Date.now()}`, author: currentUser.username, time: 'just now', text: 'opened this issue' },
           ],
         };
-        return { ...r, issues: [newIssue, ...r.issues] };
+        return { ...r, issues: [createdIssue, ...r.issues] };
       })
     );
-    showToast(`Opened issue #${createdId}`);
-    return createdId;
+    showToast(`Opened issue #${createdIssue?.id}`);
+    return { ok: true, issue: createdIssue };
   };
 
-  const addIssueComment = (owner, name, issueId, comment) => {
+  const addIssueComment = async (owner, name, issueId, comment) => {
+    const target = getRepo(owner, name);
+    if (target?.isLive) {
+      if (!authToken) {
+        return { ok: false, error: 'Please sign in first to comment.' };
+      }
+      try {
+        const res = await fetch(
+          apiUrl(
+            `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/issues/${encodeURIComponent(issueId)}/comments`
+          ),
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...authHeaders() },
+            body: JSON.stringify({ body: comment }),
+          }
+        );
+        const data = await res.json();
+        if (!res.ok) return { ok: false, error: data.error || 'Could not post comment' };
+        showToast('Comment posted');
+        return { ok: true, comment: data.comment };
+      } catch {
+        return { ok: false, error: 'Network error posting comment' };
+      }
+    }
+
     setRepos((prev) =>
       prev.map((r) => {
         if (r.owner !== owner || r.name !== name) return r;
         return {
           ...r,
           issues: r.issues.map((issue) => {
-            if (issue.id !== issueId) return issue;
+            if ((issue.number || issue.id) !== issueId) return issue;
             return {
               ...issue,
+              commentCount: (issue.commentCount || 0) + 1,
               timeline: [
                 ...issue.timeline,
                 { id: `ic-${Date.now()}`, author: currentUser.username, time: 'just now', comment },
@@ -731,17 +913,55 @@ export function AppProvider({ children }) {
       })
     );
     showToast('Comment posted');
+    return { ok: true, comment: { id: `ic-${Date.now()}`, author: currentUser.username, body: comment, created_at: 'just now' } };
   };
 
-  const toggleIssueStatus = (owner, name, issueId) => {
+  const toggleIssueStatus = async (owner, name, issueId, currentStatus) => {
+    const target = getRepo(owner, name);
+    const nextStatus = currentStatus === 'open' ? 'closed' : 'open';
+    if (target?.isLive) {
+      if (!authToken) {
+        return { ok: false, error: 'Please sign in first to update issues.' };
+      }
+      try {
+        const res = await fetch(
+          apiUrl(
+            `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/issues/${encodeURIComponent(issueId)}`
+          ),
+          {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json', ...authHeaders() },
+            body: JSON.stringify({ status: nextStatus }),
+          }
+        );
+        const data = await res.json();
+        if (!res.ok) return { ok: false, error: data.error || 'Could not update issue' };
+        setRepos((prev) =>
+          prev.map((r) =>
+            r.owner === owner && r.name === name
+              ? {
+                  ...r,
+                  issues: r.issues.map((i) =>
+                    (i.number || i.id) === issueId ? data.issue : i
+                  ),
+                }
+              : r
+          )
+        );
+        showToast(nextStatus === 'closed' ? `Closed issue #${issueId}` : `Reopened issue #${issueId}`);
+        return { ok: true, issue: data.issue };
+      } catch {
+        return { ok: false, error: 'Network error updating issue' };
+      }
+    }
+
     setRepos((prev) =>
       prev.map((r) => {
         if (r.owner !== owner || r.name !== name) return r;
         return {
           ...r,
           issues: r.issues.map((issue) => {
-            if (issue.id !== issueId) return issue;
-            const nextStatus = issue.status === 'open' ? 'closed' : 'open';
+            if ((issue.number || issue.id) !== issueId) return issue;
             return {
               ...issue,
               status: nextStatus,
@@ -759,6 +979,7 @@ export function AppProvider({ children }) {
         };
       })
     );
+    return { ok: true };
   };
 
   const createPullRequest = async (owner, name, { title, description, sourceBranch, targetBranch, draft }) => {
@@ -865,12 +1086,16 @@ export function AppProvider({ children }) {
           return { ok: false, merged: false, error: data.error || 'Merge failed' };
         }
         await refreshRepo(owner, name);
-        showToast(`Merged PR #${prNumber} (${data.commitHash})`);
+        const closedNote = data.closedIssues?.length
+          ? ` · Auto-closed ${data.closedIssues.map((n) => `#${n}`).join(', ')}`
+          : '';
+        showToast(`Merged PR #${prNumber} (${data.commitHash})${closedNote}`);
         return {
           ok: true,
           merged: true,
           conflict: false,
           commitHash: data.commitHash,
+          closedIssues: data.closedIssues || [],
           pullRequest: data.pullRequest,
         };
       } catch {
@@ -1095,6 +1320,11 @@ export function AppProvider({ children }) {
         fetchRepoBranches,
         fetchRepoPulls,
         fetchPullDiff,
+        fetchRepoIssues,
+        fetchIssueComments,
+        fetchCollaborators,
+        addCollaborator,
+        removeCollaborator,
         commitFile,
         currentUser,
         users,

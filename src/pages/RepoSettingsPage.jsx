@@ -1,19 +1,75 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import AppLayout from '../components/AppLayout';
+import Avatar from '../components/Avatar';
 import RepoHeader from '../components/RepoHeader';
 import { useApp } from '../context/AppContext';
 
 export default function RepoSettingsPage() {
   const { owner, repo: repoName } = useParams();
   const navigate = useNavigate();
-  const { getRepo, repos, updateRepoSettings, addWebhook, deleteRepo } = useApp();
+  const {
+    getRepo,
+    repos,
+    updateRepoSettings,
+    addWebhook,
+    deleteRepo,
+    fetchCollaborators,
+    addCollaborator,
+    removeCollaborator,
+  } = useApp();
   const repo = getRepo(owner, repoName) || repos[0];
 
   const [name, setName] = useState(repo.name);
   const [defaultBranch, setDefaultBranch] = useState(repo.defaultBranch);
   const [webhookUrl, setWebhookUrl] = useState('');
   const [confirmDelete, setConfirmDelete] = useState(false);
+
+  // Collaborators state
+  const [collaborators, setCollaborators] = useState([]);
+  const [collabUser, setCollabUser] = useState('');
+  const [collabRole, setCollabRole] = useState('write');
+  const [collabError, setCollabError] = useState('');
+  const [collabBusy, setCollabBusy] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    if (!repo.isLive) {
+      setCollaborators([]);
+      return;
+    }
+    fetchCollaborators(repo.owner, repo.name).then((res) => {
+      if (active && res.ok) setCollaborators(res.collaborators || []);
+    });
+    return () => {
+      active = false;
+    };
+  }, [repo.isLive, repo.owner, repo.name, fetchCollaborators]);
+
+  const handleInviteCollab = async (e) => {
+    e.preventDefault();
+    if (!collabUser.trim()) return;
+    setCollabError('');
+    setCollabBusy(true);
+    const res = await addCollaborator(repo.owner, repo.name, collabUser.trim(), collabRole);
+    setCollabBusy(false);
+    if (!res.ok) {
+      setCollabError(res.error || 'Could not add collaborator');
+      return;
+    }
+    setCollaborators(res.collaborators || []);
+    setCollabUser('');
+  };
+
+  const handleRemoveCollab = async (username) => {
+    setCollabError('');
+    const res = await removeCollaborator(repo.owner, repo.name, username);
+    if (!res.ok) {
+      setCollabError(res.error || 'Could not remove collaborator');
+      return;
+    }
+    setCollaborators(res.collaborators || []);
+  };
 
   const handleSaveGeneral = (e) => {
     e.preventDefault();
@@ -102,6 +158,99 @@ export default function RepoSettingsPage() {
             </button>
           </div>
         </form>
+
+        {/* Collaborators & Access Control */}
+        <section className="bg-light-surface-card dark:bg-dark-surface-card border border-light-outline dark:border-dark-outline rounded-md p-xl flex flex-col gap-md">
+          <div>
+            <h3 className="font-title text-title-md">Collaborators</h3>
+            <p className="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant mt-xs">
+              Grant <code className="font-code">read</code>, <code className="font-code">write</code>, or{' '}
+              <code className="font-code">admin</code> access to other DEVORA users.
+            </p>
+          </div>
+
+          {collabError && (
+            <div className="p-sm rounded bg-light-danger-subtle dark:bg-dark-danger-subtle border border-light-danger dark:border-dark-danger text-light-danger dark:text-dark-danger font-body text-body-sm">
+              {collabError}
+            </div>
+          )}
+
+          <form onSubmit={handleInviteCollab} className="flex flex-wrap items-end gap-sm">
+            <label className="flex-1 min-w-[200px] flex flex-col gap-xs">
+              <span className="font-label text-label-sm">Username or email</span>
+              <input
+                type="text"
+                required
+                value={collabUser}
+                onChange={(e) => setCollabUser(e.target.value)}
+                placeholder="e.g. elena-vance"
+                className={inputClass}
+              />
+            </label>
+            <label className="flex flex-col gap-xs">
+              <span className="font-label text-label-sm">Role</span>
+              <select
+                value={collabRole}
+                onChange={(e) => setCollabRole(e.target.value)}
+                className={inputClass}
+              >
+                <option value="read">read</option>
+                <option value="write">write</option>
+                <option value="admin">admin</option>
+              </select>
+            </label>
+            <button
+              type="submit"
+              disabled={collabBusy}
+              className="px-lg py-sm rounded bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary font-label text-label-md hover:opacity-90 disabled:opacity-60"
+            >
+              {collabBusy ? 'Adding...' : 'Add collaborator'}
+            </button>
+          </form>
+
+          <div className="divide-y divide-light-outline dark:divide-dark-outline border border-light-outline dark:border-dark-outline rounded-md">
+            <div className="px-md py-sm flex items-center justify-between gap-sm bg-light-surface-sidebar dark:bg-dark-surface-secondary/50">
+              <div className="flex items-center gap-sm">
+                <Avatar username={repo.owner} size="sm" />
+                <span className="font-code text-code-sm">@{repo.owner}</span>
+              </div>
+              <span className="px-sm py-0.5 rounded-full bg-light-primary/15 dark:bg-dark-primary/20 text-light-primary dark:text-dark-primary font-label text-label-sm">
+                owner
+              </span>
+            </div>
+            {collaborators.length === 0 ? (
+              <div className="px-md py-md font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                No additional collaborators added yet.
+              </div>
+            ) : (
+              collaborators.map((c) => (
+                <div key={c.username} className="px-md py-sm flex items-center justify-between gap-sm">
+                  <div className="flex items-center gap-sm min-w-0">
+                    <Avatar username={c.username} size="sm" />
+                    <div className="min-w-0">
+                      <p className="font-code text-code-sm truncate">@{c.username}</p>
+                      <p className="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant truncate">
+                        {c.email}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-sm shrink-0">
+                    <span className="px-sm py-0.5 rounded-full border border-light-outline dark:border-dark-outline font-label text-label-sm">
+                      {c.role}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => handleRemoveCollab(c.username)}
+                      className="px-sm py-xs rounded border border-light-outline dark:border-dark-outline text-light-danger dark:text-dark-danger font-label text-label-sm hover:bg-light-danger-subtle dark:hover:bg-dark-danger-subtle"
+                    >
+                      Remove
+                    </button>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        </section>
 
         {/* Branch Protection & Webhooks */}
         <section className="bg-light-surface-card dark:bg-dark-surface-card border border-light-outline dark:border-dark-outline rounded-md p-xl flex flex-col gap-md">

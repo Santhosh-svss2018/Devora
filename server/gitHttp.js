@@ -4,6 +4,7 @@ import express from 'express';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { db } from './db.js';
+import { canAccessRepo } from './access.js';
 import { getBareRepoPath, sanitizeSegment } from './gitService.js';
 
 export const HAS_CUSTOM_JWT_SECRET = Boolean(process.env.JWT_SECRET || process.env.DEVORA_JWT_SECRET);
@@ -72,16 +73,20 @@ function lookupRepo(owner, repo) {
   return { row, cleanOwner, cleanRepo };
 }
 
-function requirePushAuth(req, res, owner) {
+function requireGitAccess(req, res, repo, requiredRole) {
   const user = authenticateGitRequest(req);
+  if (requiredRole === 'read' && canAccessRepo(repo, user, 'read')) {
+    return user || true;
+  }
   if (!user) {
-    res.set('WWW-Authenticate', 'Basic realm="DEVORA Git"');
-    res.status(401).send('Authentication required to push to DEVORA.');
+    res.set('WWW-Authenticate', 'Basic realm="DEVORA"');
+    res.status(401).send('Authentication required.');
     return null;
   }
-  // Allow owner to push to their repo (or any org-like repo name)
-  if (user.username.toLowerCase() !== String(owner).toLowerCase()) {
-    res.status(403).send(`Forbidden: @${user.username} cannot push to ${owner}'s repository.`);
+  if (!canAccessRepo(repo, user, requiredRole)) {
+    res
+      .status(403)
+      .send(`Forbidden: @${user.username} does not have ${requiredRole} access to this repository.`);
     return null;
   }
   return user;
@@ -101,16 +106,8 @@ router.get('/:owner/:repo/info/refs', (req, res) => {
     return res.status(404).send('Repository not found');
   }
 
-  // Require auth for push discovery or private clone/pull
-  if (service === 'git-receive-pack') {
-    if (!requirePushAuth(req, res, cleanOwner)) return;
-  } else if (row.visibility === 'private') {
-    const user = authenticateGitRequest(req);
-    if (!user) {
-      res.set('WWW-Authenticate', 'Basic realm="DEVORA Git"');
-      return res.status(401).send('Authentication required for private repository.');
-    }
-  }
+  const requiredRole = service === 'git-receive-pack' ? 'write' : 'read';
+  if (!requireGitAccess(req, res, row, requiredRole)) return;
 
   let repoPath;
   try {
@@ -153,15 +150,8 @@ function handleServicePost(service) {
     const { row, cleanOwner, cleanRepo } = lookupRepo(req.params.owner, req.params.repo);
     if (!row) return res.status(404).send('Repository not found');
 
-    if (service === 'git-receive-pack') {
-      if (!requirePushAuth(req, res, cleanOwner)) return;
-    } else if (row.visibility === 'private') {
-      const user = authenticateGitRequest(req);
-      if (!user) {
-        res.set('WWW-Authenticate', 'Basic realm="DEVORA Git"');
-        return res.status(401).send('Authentication required.');
-      }
-    }
+    const requiredRole = service === 'git-receive-pack' ? 'write' : 'read';
+    if (!requireGitAccess(req, res, row, requiredRole)) return;
 
     let repoPath;
     try {

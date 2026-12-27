@@ -1,72 +1,166 @@
-import { useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useParams } from 'react-router-dom';
 import AppLayout from '../components/AppLayout';
 import Avatar from '../components/Avatar';
 import RepoHeader from '../components/RepoHeader';
 import { useApp } from '../context/AppContext';
 
+const AVAILABLE_LABELS = ['bug', 'enhancement', 'documentation', 'high-priority', 'security'];
+
 export default function IssuesPage() {
   const { owner, repo: repoName } = useParams();
-  const { getRepo, repos, createIssue, addIssueComment, toggleIssueStatus } = useApp();
+  const {
+    getRepo,
+    repos,
+    fetchRepoIssues,
+    fetchIssueComments,
+    createIssue,
+    addIssueComment,
+    toggleIssueStatus,
+  } = useApp();
   const repo = getRepo(owner, repoName) || repos[0];
 
+  const [liveIssues, setLiveIssues] = useState(null);
+  const [liveComments, setLiveComments] = useState([]);
   const [showNew, setShowNew] = useState(false);
   const [statusFilter, setStatusFilter] = useState('open');
-  const [selectedId, setSelectedId] = useState(repo.issues[0]?.id || null);
+  const [selectedId, setSelectedId] = useState(repo.issues[0]?.number || repo.issues[0]?.id || null);
 
   // New issue form
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
-  const [priority, setPriority] = useState('High');
-  const [milestone, setMilestone] = useState('v2.5');
+  const [priority, setPriority] = useState('Medium');
+  const [selectedLabels, setSelectedLabels] = useState(['enhancement']);
+  const [error, setError] = useState('');
+  const [submitting, setSubmitting] = useState(false);
   const [commentText, setCommentText] = useState('');
+  const [commentSubmitting, setCommentSubmitting] = useState(false);
+
+  const loadIssues = useCallback(async () => {
+    if (!repo.isLive) {
+      setLiveIssues(null);
+      return;
+    }
+    const res = await fetchRepoIssues(repo.owner, repo.name);
+    if (res?.issues) {
+      setLiveIssues(res.issues);
+    }
+  }, [repo.isLive, repo.owner, repo.name, fetchRepoIssues]);
+
+  useEffect(() => {
+    loadIssues();
+  }, [loadIssues]);
+
+  const displayedIssues = liveIssues ?? repo.issues;
 
   const openCount = useMemo(
-    () => repo.issues.filter((i) => i.status === 'open').length,
-    [repo.issues]
+    () => displayedIssues.filter((i) => i.status === 'open').length,
+    [displayedIssues]
   );
   const closedCount = useMemo(
-    () => repo.issues.filter((i) => i.status === 'closed').length,
-    [repo.issues]
+    () => displayedIssues.filter((i) => i.status === 'closed').length,
+    [displayedIssues]
   );
 
   const visibleIssues = useMemo(
-    () => repo.issues.filter((i) => i.status === statusFilter),
-    [repo.issues, statusFilter]
+    () => displayedIssues.filter((i) => i.status === statusFilter),
+    [displayedIssues, statusFilter]
   );
 
   const activeIssue =
-    repo.issues.find((i) => i.id === selectedId) || visibleIssues[0] || repo.issues[0];
+    displayedIssues.find((i) => (i.number || i.id) === selectedId) || visibleIssues[0] || displayedIssues[0];
+  const activeNumber = activeIssue?.number || activeIssue?.id;
 
-  const handleSubmit = (e) => {
+  useEffect(() => {
+    let active = true;
+    if (!repo.isLive || !activeNumber) {
+      setLiveComments([]);
+      return;
+    }
+    fetchIssueComments(repo.owner, repo.name, activeNumber).then((res) => {
+      if (active && res?.comments) setLiveComments(res.comments);
+    });
+    return () => {
+      active = false;
+    };
+  }, [repo.isLive, repo.owner, repo.name, activeNumber, fetchIssueComments]);
+
+  const toggleLabel = (label) => {
+    setSelectedLabels((prev) =>
+      prev.includes(label) ? prev.filter((l) => l !== label) : [...prev, label]
+    );
+  };
+
+  const handleSubmit = async (e) => {
     e.preventDefault();
     if (!title.trim()) return;
-    const newId = createIssue(repo.owner, repo.name, {
+    setError('');
+    setSubmitting(true);
+    const res = await createIssue(repo.owner, repo.name, {
       title: title.trim(),
       description: description.trim(),
       priority,
-      milestone,
-      labels: [priority],
+      labels: selectedLabels.length ? selectedLabels : [priority.toLowerCase()],
     });
+    setSubmitting(false);
+    if (!res.ok) {
+      setError(res.error || 'Could not create issue');
+      return;
+    }
+    const created = res.issue;
+    if (created) {
+      setLiveIssues((prev) =>
+        prev ? [created, ...prev.filter((i) => (i.number || i.id) !== (created.number || created.id))] : [created]
+      );
+      setSelectedId(created.number || created.id);
+    }
     setTitle('');
     setDescription('');
     setShowNew(false);
     setStatusFilter('open');
-    setSelectedId(newId);
   };
 
-  const handleComment = (e) => {
+  const handleComment = async (e) => {
     e.preventDefault();
     if (!commentText.trim() || !activeIssue) return;
-    addIssueComment(repo.owner, repo.name, activeIssue.id, commentText.trim());
+    setCommentSubmitting(true);
+    const res = await addIssueComment(repo.owner, repo.name, activeNumber, commentText.trim());
+    setCommentSubmitting(false);
+    if (!res.ok) {
+      setError(res.error || 'Could not post comment');
+      return;
+    }
+    if (repo.isLive && res.comment) {
+      setLiveComments((prev) => [...prev, res.comment]);
+      setLiveIssues((prev) =>
+        prev
+          ? prev.map((i) =>
+              (i.number || i.id) === activeNumber ? { ...i, commentCount: (i.commentCount || 0) + 1 } : i
+            )
+          : prev
+      );
+    }
     setCommentText('');
   };
 
+  const handleToggleStatus = async () => {
+    if (!activeIssue) return;
+    const res = await toggleIssueStatus(repo.owner, repo.name, activeNumber, activeIssue.status);
+    if (res.ok && res.issue && repo.isLive) {
+      setLiveIssues((prev) =>
+        prev
+          ? prev.map((i) => ((i.number || i.id) === activeNumber ? res.issue : i))
+          : prev
+      );
+    }
+  };
+
   const badgeTone = (label) => {
-    if (label === 'High' || label === 'Bug') {
+    const low = String(label).toLowerCase();
+    if (low === 'high' || low === 'high-priority' || low === 'bug' || low === 'security') {
       return 'bg-light-danger-subtle dark:bg-dark-danger-subtle text-light-danger dark:text-dark-danger';
     }
-    if (label === 'Enhancement' || label === 'Medium') {
+    if (low === 'enhancement' || low === 'medium') {
       return 'bg-light-warning-subtle dark:bg-dark-warning-subtle text-light-warning dark:text-dark-warning';
     }
     return 'border border-light-outline dark:border-dark-outline text-light-on-surface-variant dark:text-dark-on-surface-variant';
@@ -81,17 +175,26 @@ export default function IssuesPage() {
           <div>
             <h2 className="font-headline text-headline-lg">Issues</h2>
             <p className="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant mt-xs">
-              Track bugs, enhancements, and release milestones.
+              Track bugs and features. Reference <code className="font-code">Fixes #1</code> in a PR to auto-close on merge.
             </p>
           </div>
           <button
             type="button"
-            onClick={() => setShowNew((v) => !v)}
+            onClick={() => {
+              setError('');
+              setShowNew((v) => !v);
+            }}
             className="px-lg py-sm rounded bg-light-success dark:bg-dark-success text-light-on-success dark:text-dark-on-success font-label text-label-lg hover:opacity-90 self-start sm:self-auto"
           >
             {showNew ? 'Close form' : 'New issue'}
           </button>
         </div>
+
+        {error && (
+          <div className="p-sm rounded bg-light-danger-subtle dark:bg-dark-danger-subtle border border-light-danger dark:border-dark-danger text-light-danger dark:text-dark-danger font-body text-body-sm">
+            {error}
+          </div>
+        )}
 
         {/* Collapsible New Issue Creation Form */}
         {showNew && (
@@ -115,33 +218,40 @@ export default function IssuesPage() {
               placeholder="Describe the bug or enhancement..."
               className="px-md py-sm rounded bg-light-surface dark:bg-dark-surface-sidebar border border-light-outline dark:border-dark-outline font-body text-body-md focus:ring-0 focus:border-light-primary dark:focus:border-dark-primary"
             />
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-md">
-              <label className="flex flex-col gap-xs">
-                <span className="font-label text-label-md">Priority</span>
-                <select
-                  value={priority}
-                  onChange={(e) => setPriority(e.target.value)}
-                  className="px-md py-sm rounded bg-light-surface dark:bg-dark-surface-sidebar border border-light-outline dark:border-dark-outline font-body text-body-sm focus:ring-0"
-                >
-                  <option value="High">High</option>
-                  <option value="Medium">Medium</option>
-                  <option value="Low">Low</option>
-                  <option value="Enhancement">Enhancement</option>
-                </select>
-              </label>
-              <label className="flex flex-col gap-xs">
-                <span className="font-label text-label-md">Milestone</span>
-                <select
-                  value={milestone}
-                  onChange={(e) => setMilestone(e.target.value)}
-                  className="px-md py-sm rounded bg-light-surface dark:bg-dark-surface-sidebar border border-light-outline dark:border-dark-outline font-code text-code-sm focus:ring-0"
-                >
-                  <option value="v2.5">v2.5</option>
-                  <option value="v2.4.1">v2.4.1</option>
-                  <option value="v3.0">v3.0</option>
-                </select>
-              </label>
+            <div className="flex flex-col gap-xs">
+              <span className="font-label text-label-md">Labels</span>
+              <div className="flex flex-wrap gap-xs">
+                {AVAILABLE_LABELS.map((label) => {
+                  const active = selectedLabels.includes(label);
+                  return (
+                    <button
+                      key={label}
+                      type="button"
+                      onClick={() => toggleLabel(label)}
+                      className={`px-sm py-xs rounded-full font-label text-label-sm border transition-colors ${
+                        active
+                          ? 'bg-light-primary/15 dark:bg-dark-primary/20 border-light-primary dark:border-dark-primary text-light-primary dark:text-dark-primary'
+                          : 'border-light-outline dark:border-dark-outline text-light-on-surface-variant dark:text-dark-on-surface-variant'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
+            <label className="flex flex-col gap-xs max-w-xs">
+              <span className="font-label text-label-md">Priority</span>
+              <select
+                value={priority}
+                onChange={(e) => setPriority(e.target.value)}
+                className="px-md py-sm rounded bg-light-surface dark:bg-dark-surface-sidebar border border-light-outline dark:border-dark-outline font-body text-body-sm focus:ring-0"
+              >
+                <option value="High">High</option>
+                <option value="Medium">Medium</option>
+                <option value="Low">Low</option>
+              </select>
+            </label>
             <div className="flex justify-end gap-sm pt-xs">
               <button
                 type="button"
@@ -152,9 +262,10 @@ export default function IssuesPage() {
               </button>
               <button
                 type="submit"
-                className="px-lg py-sm rounded bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary font-label text-label-md hover:opacity-90"
+                disabled={submitting}
+                className="px-lg py-sm rounded bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary font-label text-label-md hover:opacity-90 disabled:opacity-60"
               >
-                Submit issue
+                {submitting ? 'Submitting...' : 'Submit issue'}
               </button>
             </div>
           </form>
@@ -195,12 +306,13 @@ export default function IssuesPage() {
                 </div>
               ) : (
                 visibleIssues.map((issue) => {
-                  const selected = activeIssue?.id === issue.id;
+                  const num = issue.number || issue.id;
+                  const selected = activeNumber === num;
                   return (
                     <button
-                      key={issue.id}
+                      key={num}
                       type="button"
-                      onClick={() => setSelectedId(issue.id)}
+                      onClick={() => setSelectedId(num)}
                       className={`w-full text-left px-lg py-md flex items-start justify-between gap-md transition-colors ${
                         selected
                           ? 'bg-light-primary/5 dark:bg-dark-primary/10'
@@ -221,12 +333,15 @@ export default function IssuesPage() {
                         <div className="min-w-0">
                           <p className="font-title text-title-md">{issue.title}</p>
                           <p className="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">
-                            #{issue.id} opened {issue.openedAt} by {issue.author} · Milestone: {issue.milestone}
+                            #{num} opened {issue.openedAt} by {issue.author}
+                            {typeof issue.commentCount === 'number' && issue.commentCount > 0 && (
+                              <span> · {issue.commentCount} {issue.commentCount === 1 ? 'comment' : 'comments'}</span>
+                            )}
                           </p>
                         </div>
                       </div>
                       <div className="flex items-center gap-xs shrink-0 flex-wrap justify-end">
-                        {issue.labels.map((label) => (
+                        {(issue.labels || []).map((label) => (
                           <span
                             key={label}
                             className={`px-sm py-xs rounded-full font-label text-label-sm ${badgeTone(label)}`}
@@ -242,11 +357,11 @@ export default function IssuesPage() {
             </div>
           </section>
 
-          {/* Issue Detail & Timeline Sidebar */}
+          {/* Issue Detail & Comments Sidebar */}
           {activeIssue && (
             <aside className="lg:col-span-5 bg-light-surface-card dark:bg-dark-surface-card border border-light-outline dark:border-dark-outline rounded-md p-lg flex flex-col gap-md">
               <div className="flex items-center justify-between gap-sm border-b border-light-outline dark:border-dark-outline pb-md">
-                <h3 className="font-title text-title-md">Issue #{activeIssue.id} Timeline</h3>
+                <h3 className="font-title text-title-md">Issue #{activeNumber}</h3>
                 <span
                   className={`px-sm py-xs rounded-full font-label text-label-sm capitalize ${
                     activeIssue.status === 'open'
@@ -259,40 +374,58 @@ export default function IssuesPage() {
               </div>
 
               <p className="font-title text-title-md">{activeIssue.title}</p>
-              <p className="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">
-                {activeIssue.description}
+              <p className="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant whitespace-pre-line">
+                {activeIssue.body || activeIssue.description || 'No description provided.'}
               </p>
 
               <div className="flex flex-col gap-md font-body text-body-sm pt-xs">
-                {activeIssue.timeline.map((ev) =>
-                  ev.comment ? (
-                    <div
-                      key={ev.id}
-                      className="p-md rounded bg-light-surface-sidebar dark:bg-dark-surface-sidebar border border-light-outline dark:border-dark-outline"
-                    >
-                      <div className="flex items-center gap-xs mb-xs">
-                        <Avatar username={ev.author} size="xs" />
-                        <p className="font-label text-label-md">{ev.author}</p>
-                        <span className="text-light-on-surface-variant dark:text-dark-on-surface-variant text-label-sm">
-                          · {ev.time}
-                        </span>
+                {repo.isLive
+                  ? liveComments.map((c) => (
+                      <div
+                        key={c.id}
+                        className="p-md rounded bg-light-surface-sidebar dark:bg-dark-surface-sidebar border border-light-outline dark:border-dark-outline"
+                      >
+                        <div className="flex items-center gap-xs mb-xs">
+                          <Avatar username={c.author} size="xs" />
+                          <p className="font-label text-label-md">{c.author}</p>
+                          <span className="text-light-on-surface-variant dark:text-dark-on-surface-variant text-label-sm">
+                            · {c.created_at}
+                          </span>
+                        </div>
+                        <p className="text-light-on-surface-variant dark:text-dark-on-surface-variant whitespace-pre-line">
+                          {c.body}
+                        </p>
                       </div>
-                      <p className="text-light-on-surface-variant dark:text-dark-on-surface-variant">
-                        {ev.comment}
-                      </p>
-                    </div>
-                  ) : (
-                    <div key={ev.id} className="flex items-center gap-sm">
-                      <Avatar username={ev.author} size="sm" />
-                      <span>
-                        <span className="font-label">{ev.author}</span> {ev.text} ·{' '}
-                        <span className="text-light-on-surface-variant dark:text-dark-on-surface-variant">
-                          {ev.time}
-                        </span>
-                      </span>
-                    </div>
-                  )
-                )}
+                    ))
+                  : (activeIssue.timeline || []).map((ev) =>
+                      ev.comment ? (
+                        <div
+                          key={ev.id}
+                          className="p-md rounded bg-light-surface-sidebar dark:bg-dark-surface-sidebar border border-light-outline dark:border-dark-outline"
+                        >
+                          <div className="flex items-center gap-xs mb-xs">
+                            <Avatar username={ev.author} size="xs" />
+                            <p className="font-label text-label-md">{ev.author}</p>
+                            <span className="text-light-on-surface-variant dark:text-dark-on-surface-variant text-label-sm">
+                              · {ev.time}
+                            </span>
+                          </div>
+                          <p className="text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                            {ev.comment}
+                          </p>
+                        </div>
+                      ) : (
+                        <div key={ev.id} className="flex items-center gap-sm">
+                          <Avatar username={ev.author} size="sm" />
+                          <span>
+                            <span className="font-label">{ev.author}</span> {ev.text} ·{' '}
+                            <span className="text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                              {ev.time}
+                            </span>
+                          </span>
+                        </div>
+                      )
+                    )}
               </div>
 
               <form onSubmit={handleComment} className="flex flex-col gap-xs pt-md border-t border-light-outline dark:border-dark-outline">
@@ -306,16 +439,17 @@ export default function IssuesPage() {
                 <div className="flex items-center justify-between gap-sm pt-xs">
                   <button
                     type="button"
-                    onClick={() => toggleIssueStatus(repo.owner, repo.name, activeIssue.id)}
+                    onClick={handleToggleStatus}
                     className="px-md py-xs rounded border border-light-outline dark:border-dark-outline font-label text-label-sm hover:bg-light-surface-secondary dark:hover:bg-dark-surface-secondary"
                   >
                     {activeIssue.status === 'open' ? 'Close issue' : 'Reopen issue'}
                   </button>
                   <button
                     type="submit"
-                    className="px-md py-xs rounded bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary font-label text-label-sm"
+                    disabled={commentSubmitting}
+                    className="px-md py-xs rounded bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary font-label text-label-sm disabled:opacity-60"
                   >
-                    Comment
+                    {commentSubmitting ? 'Posting...' : 'Comment'}
                   </button>
                 </div>
               </form>
