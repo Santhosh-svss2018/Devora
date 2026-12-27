@@ -1,0 +1,13 @@
+{
+  "name": "devora-cli",
+  "version": "1.0.0",
+  "description": "Custom `dev` CLI for the DEVORA cloud repository platform",
+  "type": "module",
+  "bin": {
+    "dev": "./bin/dev.js"
+  },
+  "dependencies": {
+    "axios": "^1.7.9",
+    "commander": "^12.1.0"
+  }
+}
