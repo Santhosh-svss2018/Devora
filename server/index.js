@@ -5,13 +5,17 @@ import jwt from 'jsonwebtoken';
 import { db, ensureSeedUser, publicUser, STORAGE_DIR } from './db.js';
 import gitHttpRouter, { HAS_CUSTOM_JWT_SECRET, JWT_SECRET } from './gitHttp.js';
 import {
-  createBranchOnDisk,
+  branchExists,
+  commitFileEdit,
+  createBranch,
   deleteBareRepo,
   getBlob,
+  getBranchDiff,
   getBranches,
   getCommits,
   getTree,
   initBareRepo,
+  mergeBranches,
   sanitizeSegment,
 } from './gitService.js';
 
@@ -88,6 +92,38 @@ function signToken(user) {
   });
 }
 
+function formatPrRow(p) {
+  const number = p.number || p.id;
+  const description = p.description || p.body || '';
+  return {
+    id: number,
+    dbId: p.id,
+    number,
+    title: p.title,
+    description,
+    status: p.status === 'merged' ? 'closed' : p.status,
+    merged: p.status === 'merged',
+    author: p.author_username || p.author,
+    sourceBranch: p.source_branch,
+    targetBranch: p.target_branch,
+    mergeCommitHash: p.merge_commit_hash || null,
+    openedAt: p.created_at,
+    mergedAt: p.merged_at || null,
+    commentsCount: 0,
+    commitsCount: 1,
+    filesChangedCount: 0,
+    additions: 0,
+    deletions: 0,
+    hasConflict: false,
+    checksStatus: 'passing',
+    checksPassed: 1,
+    checksTotal: 1,
+    reviewers: [],
+    timeline: [],
+    reviewFiles: [],
+  };
+}
+
 function formatRepoRow(row) {
   const branches = getBranches(row.owner_username, row.name, row.default_branch);
   const commits = getCommits(row.owner_username, row.name, row.default_branch, 20);
@@ -106,7 +142,7 @@ function formatRepoRow(row) {
        FROM pull_requests p
        JOIN users u ON u.id = p.author_id
        WHERE p.repo_id = ?
-       ORDER BY p.id DESC`
+       ORDER BY COALESCE(p.number, p.id) DESC`
     )
     .all(row.id);
 
@@ -150,28 +186,7 @@ function formatRepoRow(row) {
       openedAt: i.created_at,
       timeline: [{ id: `iss-${i.id}`, author: i.author_username, time: i.created_at, text: 'opened this issue' }],
     })),
-    pullRequests: prRows.map((p) => ({
-      id: p.id,
-      title: p.title,
-      description: p.body,
-      status: p.status,
-      author: p.author_username,
-      sourceBranch: p.source_branch,
-      targetBranch: p.target_branch,
-      openedAt: p.created_at,
-      commentsCount: 0,
-      commitsCount: 1,
-      filesChangedCount: 1,
-      additions: 0,
-      deletions: 0,
-      hasConflict: false,
-      checksStatus: 'passing',
-      checksPassed: 1,
-      checksTotal: 1,
-      reviewers: [],
-      timeline: [],
-      reviewFiles: [],
-    })),
+    pullRequests: prRows.map(formatPrRow),
     protection: {
       requireReviews: false,
       requireStatusChecks: false,
@@ -444,16 +459,57 @@ app.get('/api/repos/:owner/:repo/branches', (req, res) => {
   }
 });
 
-app.post('/api/repos/:owner/:repo/branches', requireAuth, (req, res) => {
+function requireRepoWrite(req, res) {
   const row = findRepoRow(req.params.owner, req.params.repo);
-  if (!row) return res.status(404).json({ error: 'Repository not found' });
-  const branchName = String(req.body?.name || '').trim().replace(/\s+/g, '-');
+  if (!row) {
+    res.status(404).json({ error: 'Repository not found' });
+    return null;
+  }
+  if (row.owner_id !== req.user.id) {
+    res.status(403).json({ error: 'You do not have write access to this repository.' });
+    return null;
+  }
+  return row;
+}
+
+app.post('/api/repos/:owner/:repo/branches', requireAuth, (req, res) => {
+  const row = requireRepoWrite(req, res);
+  if (!row) return;
+  const branchName = String(req.body?.name || '').trim();
+  const fromBranch = String(req.body?.fromBranch || row.default_branch || 'main').trim();
   if (!branchName) return res.status(400).json({ error: 'Branch name is required' });
   try {
-    createBranchOnDisk(row.owner_username, row.name, branchName, row.default_branch);
-    res.status(201).json({ branches: getBranches(row.owner_username, row.name, row.default_branch) });
+    const result = createBranch(row.owner_username, row.name, branchName, fromBranch);
+    res.status(201).json(result);
   } catch (err) {
     res.status(400).json({ error: err.message });
+  }
+});
+
+// ─── Browser File Editor / Commit Endpoint ─────────────────
+app.put('/api/repos/:owner/:repo/files', requireAuth, (req, res) => {
+  const row = requireRepoWrite(req, res);
+  if (!row) return;
+  const branch = String(req.body?.branch || row.default_branch || 'main').trim();
+  const filePath = String(req.body?.path || '').trim();
+  const content = req.body?.content ?? '';
+  const message = String(req.body?.message || '').trim();
+
+  if (!filePath) return res.status(400).json({ error: 'File path is required' });
+
+  try {
+    const result = commitFileEdit(row.owner_username, row.name, {
+      branch,
+      filePath,
+      content: String(content),
+      message: message || `Update ${filePath}`,
+      authorName: req.user.username,
+      authorEmail: req.user.email,
+    });
+    res.status(200).json({ commit: result });
+  } catch (err) {
+    const status = /does not exist|invalid|no changes|required/i.test(err.message) ? 400 : 500;
+    res.status(status).json({ error: err.message });
   }
 });
 
@@ -486,37 +542,138 @@ app.post('/api/repos/:owner/:repo/issues', requireAuth, (req, res) => {
 });
 
 // ─── Pull Requests ─────────────────────────────────────────
+function findPullRequestRow(repoId, numParam) {
+  const num = Number(numParam);
+  if (!Number.isFinite(num)) return null;
+  return db
+    .prepare(
+      `SELECT p.*, u.username AS author_username
+       FROM pull_requests p
+       JOIN users u ON u.id = p.author_id
+       WHERE p.repo_id = ? AND (p.number = ? OR p.id = ?)
+       ORDER BY CASE WHEN p.number = ? THEN 0 ELSE 1 END
+       LIMIT 1`
+    )
+    .get(repoId, num, num, num);
+}
+
 app.get('/api/repos/:owner/:repo/pulls', (req, res) => {
   const row = findRepoRow(req.params.owner, req.params.repo);
   if (!row) return res.status(404).json({ error: 'Repository not found' });
   const pulls = db
     .prepare(
-      `SELECT p.*, u.username AS author
+      `SELECT p.*, u.username AS author_username
        FROM pull_requests p JOIN users u ON u.id = p.author_id
-       WHERE p.repo_id = ? ORDER BY p.id DESC`
+       WHERE p.repo_id = ? ORDER BY COALESCE(p.number, p.id) DESC`
     )
     .all(row.id);
-  res.json({ pullRequests: pulls });
+  res.json({ pullRequests: pulls.map(formatPrRow) });
 });
 
 app.post('/api/repos/:owner/:repo/pulls', requireAuth, (req, res) => {
-  const row = findRepoRow(req.params.owner, req.params.repo);
-  if (!row) return res.status(404).json({ error: 'Repository not found' });
+  const row = requireRepoWrite(req, res);
+  if (!row) return;
   const title = String(req.body?.title || '').trim();
   const sourceBranch = String(req.body?.sourceBranch || req.body?.source_branch || '').trim();
-  const targetBranch = String(req.body?.targetBranch || req.body?.target_branch || row.default_branch).trim();
-  if (!title || !sourceBranch) {
-    return res.status(400).json({ error: 'Title and source branch are required' });
+  const targetBranch = String(
+    req.body?.targetBranch || req.body?.target_branch || row.default_branch
+  ).trim();
+  if (!title || !sourceBranch || !targetBranch) {
+    return res.status(400).json({ error: 'Title, sourceBranch, and targetBranch are required' });
   }
-  const body = String(req.body?.body || req.body?.description || '').trim();
+  if (sourceBranch === targetBranch) {
+    return res.status(400).json({ error: 'Source and target branches must be different' });
+  }
+  if (!branchExists(row.owner_username, row.name, sourceBranch)) {
+    return res.status(400).json({ error: `Source branch "${sourceBranch}" does not exist` });
+  }
+  if (!branchExists(row.owner_username, row.name, targetBranch)) {
+    return res.status(400).json({ error: `Target branch "${targetBranch}" does not exist` });
+  }
+
+  const description = String(req.body?.description || req.body?.body || '').trim();
   const status = req.body?.draft ? 'draft' : 'open';
+  const nextNumRow = db
+    .prepare('SELECT COALESCE(MAX(number), 0) + 1 AS next_num FROM pull_requests WHERE repo_id = ?')
+    .get(row.id);
+  const number = nextNumRow.next_num;
+
   const info = db
     .prepare(
-      'INSERT INTO pull_requests (repo_id, author_id, title, body, source_branch, target_branch, status) VALUES (?, ?, ?, ?, ?, ?, ?)'
+      `INSERT INTO pull_requests
+         (repo_id, number, author_id, title, description, body, source_branch, target_branch, status)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
-    .run(row.id, req.user.id, title, body, sourceBranch, targetBranch, status);
-  const pr = db.prepare('SELECT * FROM pull_requests WHERE id = ?').get(info.lastInsertRowid);
-  res.status(201).json({ pullRequest: { ...pr, author: req.user.username } });
+    .run(row.id, number, req.user.id, title, description, description, sourceBranch, targetBranch, status);
+
+  const prRow = db
+    .prepare(
+      `SELECT p.*, u.username AS author_username
+       FROM pull_requests p JOIN users u ON u.id = p.author_id
+       WHERE p.id = ?`
+    )
+    .get(info.lastInsertRowid);
+
+  res.status(201).json({ pullRequest: formatPrRow(prRow) });
+});
+
+app.get('/api/repos/:owner/:repo/pulls/:number/diff', (req, res) => {
+  const row = findRepoRow(req.params.owner, req.params.repo);
+  if (!row) return res.status(404).json({ error: 'Repository not found' });
+  const pr = findPullRequestRow(row.id, req.params.number);
+  if (!pr) return res.status(404).json({ error: 'Pull request not found' });
+
+  try {
+    const diff = getBranchDiff(row.owner_username, row.name, pr.target_branch, pr.source_branch);
+    res.json({ pullRequest: formatPrRow(pr), ...diff });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/repos/:owner/:repo/pulls/:number/merge', requireAuth, (req, res) => {
+  const row = requireRepoWrite(req, res);
+  if (!row) return;
+  const pr = findPullRequestRow(row.id, req.params.number);
+  if (!pr) return res.status(404).json({ error: 'Pull request not found' });
+  if (pr.status === 'merged') {
+    return res.status(409).json({
+      merged: false,
+      conflict: false,
+      error: `Pull request #${pr.number || pr.id} is already merged.`,
+    });
+  }
+
+  try {
+    const result = mergeBranches(row.owner_username, row.name, {
+      baseBranch: pr.target_branch,
+      headBranch: pr.source_branch,
+      message: `Merge PR #${pr.number || pr.id}: ${pr.title}`,
+      authorName: req.user.username,
+      authorEmail: req.user.email,
+    });
+
+    if (!result.merged) {
+      return res.status(409).json(result);
+    }
+
+    db.prepare(
+      `UPDATE pull_requests
+       SET status = 'merged', merge_commit_hash = ?, merged_at = datetime('now')
+       WHERE id = ?`
+    ).run(result.commitHash, pr.id);
+
+    const updatedPr = findPullRequestRow(row.id, pr.number || pr.id);
+    res.status(200).json({
+      merged: true,
+      conflict: false,
+      commitHash: result.commitHash,
+      fullCommitHash: result.fullCommitHash,
+      pullRequest: formatPrRow(updatedPr),
+    });
+  } catch (err) {
+    res.status(500).json({ merged: false, error: err.message });
+  }
 });
 
 app.listen(PORT, () => {

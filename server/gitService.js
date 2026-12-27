@@ -505,10 +505,323 @@ export function getBranches(owner, repo, defaultBranch = 'main') {
     });
 }
 
-export function createBranchOnDisk(owner, repo, branchName, fromRef = 'main') {
+export function branchExists(owner, repo, branchName) {
+  const repoPath = getBareRepoPath(owner, repo);
+  if (!fs.existsSync(repoPath) || !branchName) return false;
+  try {
+    runGit(['--git-dir', repoPath, 'rev-parse', '--verify', `refs/heads/${branchName}^{commit}`], {
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function validateRelativeFilePath(filePath) {
+  const raw = String(filePath || '').trim().replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!raw) throw new Error('File path is required');
+  const segments = raw.split('/');
+  for (const seg of segments) {
+    if (!seg || seg === '.' || seg === '..' || seg === '.git') {
+      throw new Error('Invalid file path');
+    }
+  }
+  return segments.join('/');
+}
+
+/**
+ * Creates a new branch ref directly on the bare repository after validating ref format.
+ */
+export function createBranch(owner, repo, newBranch, fromBranch = 'main') {
   const repoPath = getBareRepoPath(owner, repo);
   if (!fs.existsSync(repoPath)) throw new Error('Repository not found');
-  const activeRef = resolveRef(repoPath, fromRef);
-  if (!activeRef) throw new Error('Cannot branch from an empty repository');
-  runGit(['--git-dir', repoPath, 'branch', branchName, activeRef]);
+
+  const cleanNew = String(newBranch || '').trim();
+  const cleanFrom = String(fromBranch || 'main').trim();
+  if (!cleanNew) throw new Error('Branch name is required');
+
+  try {
+    runGit(['check-ref-format', '--branch', cleanNew], { stdio: ['ignore', 'pipe', 'pipe'] });
+  } catch {
+    throw new Error(`Invalid branch name "${cleanNew}"`);
+  }
+
+  if (!branchExists(owner, repo, cleanFrom)) {
+    throw new Error(`Source branch "${cleanFrom}" does not exist`);
+  }
+
+  if (branchExists(owner, repo, cleanNew)) {
+    throw new Error(`Branch "${cleanNew}" already exists`);
+  }
+
+  runGit(['--git-dir', repoPath, 'branch', cleanNew, `refs/heads/${cleanFrom}`]);
+  const branches = getBranches(owner, repo, cleanFrom);
+  const created = branches.find((b) => b.name === cleanNew) || null;
+  return { branch: created, branches };
+}
+
+// Kept for backward compatibility
+export function createBranchOnDisk(owner, repo, branchName, fromRef = 'main') {
+  return createBranch(owner, repo, branchName, fromRef);
+}
+
+/**
+ * Clones the target branch into a temp dir, creates/updates a file, commits, and pushes back.
+ */
+export function commitFileEdit(
+  owner,
+  repo,
+  {
+    branch = 'main',
+    filePath,
+    content = '',
+    message,
+    authorName = owner,
+    authorEmail = `${owner}@devora.dev`,
+  }
+) {
+  const repoPath = getBareRepoPath(owner, repo);
+  if (!fs.existsSync(repoPath)) throw new Error('Repository not found');
+
+  const cleanBranch = String(branch || 'main').trim();
+  const safePath = validateRelativeFilePath(filePath);
+  const commitMessage = String(message || `Update ${path.basename(safePath)}`).trim();
+  if (!commitMessage) throw new Error('Commit message is required');
+
+  if (!branchExists(owner, repo, cleanBranch)) {
+    throw new Error(`Branch "${cleanBranch}" does not exist`);
+  }
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'devora-edit-'));
+  try {
+    runGit(['clone', '--single-branch', '--branch', cleanBranch, repoPath, tmpDir]);
+
+    const resolvedBase = path.resolve(tmpDir);
+    const targetPath = path.resolve(tmpDir, safePath);
+    if (!targetPath.startsWith(resolvedBase + path.sep)) {
+      throw new Error('Invalid file path');
+    }
+
+    fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+    fs.writeFileSync(targetPath, String(content), 'utf8');
+
+    const gitEnv = {
+      ...process.env,
+      GIT_AUTHOR_NAME: authorName,
+      GIT_AUTHOR_EMAIL: authorEmail,
+      GIT_COMMITTER_NAME: authorName,
+      GIT_COMMITTER_EMAIL: authorEmail,
+    };
+
+    runGit(['add', '--', safePath], { cwd: tmpDir, env: gitEnv });
+
+    try {
+      runGit(['diff', '--cached', '--quiet'], { cwd: tmpDir, env: gitEnv });
+      throw new Error('No changes to commit (file content is unchanged)');
+    } catch (err) {
+      if (err.message.includes('No changes to commit')) throw err;
+      // Non-zero exit from `git diff --cached --quiet` means there ARE staged changes
+    }
+
+    runGit(['commit', '-m', commitMessage], { cwd: tmpDir, env: gitEnv });
+    const fullHash = runGit(['rev-parse', 'HEAD'], { cwd: tmpDir }).trim();
+    const commitHash = runGit(['rev-parse', '--short', 'HEAD'], { cwd: tmpDir }).trim();
+
+    runGit(['push', 'origin', `HEAD:refs/heads/${cleanBranch}`], { cwd: tmpDir, env: gitEnv });
+
+    const text = String(content);
+    return {
+      commitHash,
+      fullHash,
+      branch: cleanBranch,
+      path: safePath,
+      name: path.basename(safePath),
+      message: commitMessage,
+      author: authorName,
+      lines: text.split(/\r?\n/).length,
+      size: formatBytes(Buffer.byteLength(text, 'utf8')),
+      language: guessLanguage(safePath),
+    };
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Parses `git diff` output into structured files & hunks for UI rendering.
+ */
+function parseUnifiedDiff(rawDiff) {
+  const files = [];
+  const sections = rawDiff.split(/^diff --git /m).slice(1);
+
+  for (const section of sections) {
+    const lines = section.split(/\r?\n/);
+    const headerMatch = lines[0]?.match(/^a\/(.+?)\s+b\/(.+)$/);
+    const filePath = headerMatch ? headerMatch[2] : 'unknown';
+
+    let status = 'modified';
+    let additions = 0;
+    let deletions = 0;
+    const hunks = [];
+    let currentHunk = null;
+    let oldLine = 1;
+    let newLine = 1;
+
+    for (const line of lines.slice(1)) {
+      if (line.startsWith('new file mode')) {
+        status = 'added';
+      } else if (line.startsWith('deleted file mode')) {
+        status = 'deleted';
+      } else if (line.startsWith('@@ ')) {
+        const m = line.match(/@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+        if (m) {
+          oldLine = Number(m[1]);
+          newLine = Number(m[2]);
+        }
+        currentHunk = { header: line, lines: [] };
+        hunks.push(currentHunk);
+      } else if (currentHunk) {
+        if (line.startsWith('+')) {
+          additions += 1;
+          currentHunk.lines.push({ type: 'add', oldLine: null, newLine: newLine++, text: line.slice(1) });
+        } else if (line.startsWith('-')) {
+          deletions += 1;
+          currentHunk.lines.push({ type: 'del', oldLine: oldLine++, newLine: null, text: line.slice(1) });
+        } else if (line.startsWith(' ')) {
+          currentHunk.lines.push({ type: 'ctx', oldLine: oldLine++, newLine: newLine++, text: line.slice(1) });
+        }
+      }
+    }
+
+    files.push({ path: filePath, status, additions, deletions, hunks });
+  }
+
+  return files;
+}
+
+/**
+ * Computes changed files, unified diff hunks, and commits between baseBranch and headBranch.
+ */
+export function getBranchDiff(owner, repo, baseBranch, headBranch) {
+  const repoPath = getBareRepoPath(owner, repo);
+  if (!fs.existsSync(repoPath)) throw new Error('Repository not found');
+  if (!branchExists(owner, repo, baseBranch)) {
+    throw new Error(`Base branch "${baseBranch}" does not exist`);
+  }
+  if (!branchExists(owner, repo, headBranch)) {
+    throw new Error(`Head branch "${headBranch}" does not exist`);
+  }
+
+  const rawDiff = runGit(['--git-dir', repoPath, 'diff', '--unified=3', `${baseBranch}...${headBranch}`]);
+  const files = parseUnifiedDiff(rawDiff);
+
+  let commits = [];
+  try {
+    const rawLog = runGit([
+      '--git-dir',
+      repoPath,
+      'log',
+      `${baseBranch}..${headBranch}`,
+      '--format=%H\x1f%h\x1f%an\x1f%ae\x1f%ar\x1f%s',
+    ]);
+    commits = rawLog
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((line) => {
+        const [fullHash, hash, author, email, timestamp, message] = line.split('\x1f');
+        return { fullHash, hash, author, email, timestamp, message };
+      });
+  } catch {
+    commits = [];
+  }
+
+  const stats = files.reduce(
+    (acc, f) => ({
+      filesChanged: acc.filesChanged + 1,
+      additions: acc.additions + f.additions,
+      deletions: acc.deletions + f.deletions,
+    }),
+    { filesChanged: 0, additions: 0, deletions: 0 }
+  );
+
+  return { baseBranch, headBranch, files, commits, rawDiff, stats };
+}
+
+/**
+ * Clones the bare repo into a temp dir, merges headBranch into baseBranch with --no-ff,
+ * and pushes back. Aborts cleanly on conflict.
+ */
+export function mergeBranches(
+  owner,
+  repo,
+  {
+    baseBranch,
+    headBranch,
+    message,
+    authorName = owner,
+    authorEmail = `${owner}@devora.dev`,
+  }
+) {
+  const repoPath = getBareRepoPath(owner, repo);
+  if (!fs.existsSync(repoPath)) throw new Error('Repository not found');
+  if (!branchExists(owner, repo, baseBranch)) {
+    throw new Error(`Base branch "${baseBranch}" does not exist`);
+  }
+  if (!branchExists(owner, repo, headBranch)) {
+    throw new Error(`Head branch "${headBranch}" does not exist`);
+  }
+
+  const mergeMsg = String(message || `Merge branch '${headBranch}' into ${baseBranch}`).trim();
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'devora-merge-'));
+
+  const gitEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: authorName,
+    GIT_AUTHOR_EMAIL: authorEmail,
+    GIT_COMMITTER_NAME: authorName,
+    GIT_COMMITTER_EMAIL: authorEmail,
+  };
+
+  try {
+    runGit(['clone', repoPath, tmpDir], { env: gitEnv });
+    runGit(['checkout', baseBranch], { cwd: tmpDir, env: gitEnv });
+
+    try {
+      runGit(['merge', '--no-ff', `origin/${headBranch}`, '-m', mergeMsg], {
+        cwd: tmpDir,
+        env: gitEnv,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch (err) {
+      const output = `${err.stdout || ''}\n${err.stderr || ''}\n${err.message || ''}`;
+      try {
+        runGit(['merge', '--abort'], { cwd: tmpDir, stdio: ['ignore', 'pipe', 'ignore'] });
+      } catch {
+        // ignore if merge wasn't in progress
+      }
+      if (/conflict|automatic merge failed/i.test(output)) {
+        return {
+          merged: false,
+          conflict: true,
+          message: 'Merge conflict detected. Resolve locally using the dev CLI.',
+        };
+      }
+      throw err;
+    }
+
+    const fullCommitHash = runGit(['rev-parse', 'HEAD'], { cwd: tmpDir }).trim();
+    const commitHash = runGit(['rev-parse', '--short', 'HEAD'], { cwd: tmpDir }).trim();
+
+    runGit(['push', 'origin', `HEAD:refs/heads/${baseBranch}`], { cwd: tmpDir, env: gitEnv });
+
+    return {
+      merged: true,
+      conflict: false,
+      commitHash,
+      fullCommitHash,
+    };
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 }

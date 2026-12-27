@@ -490,47 +490,162 @@ export function AppProvider({ children }) {
     showToast('Webhook added');
   };
 
-  const createBranch = async (owner, name, branchName) => {
-    const clean = branchName.trim().replace(/\s+/g, '-');
-    if (!clean) return;
+  const refreshRepo = useCallback(
+    async (owner, name) => {
+      try {
+        const res = await fetch(
+          apiUrl(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`),
+          { headers: authHeaders() }
+        );
+        if (!res.ok) return null;
+        const data = await res.json();
+        if (!data.repo) return null;
+        const liveRepo = normalizeLiveRepo(data.repo);
+        setRepos((prev) => {
+          const exists = prev.some(
+            (r) =>
+              r.owner.toLowerCase() === liveRepo.owner.toLowerCase() &&
+              r.name.toLowerCase() === liveRepo.name.toLowerCase()
+          );
+          if (!exists) return [liveRepo, ...prev];
+          return prev.map((r) =>
+            r.owner.toLowerCase() === liveRepo.owner.toLowerCase() &&
+            r.name.toLowerCase() === liveRepo.name.toLowerCase()
+              ? liveRepo
+              : r
+          );
+        });
+        return liveRepo;
+      } catch {
+        return null;
+      }
+    },
+    [authHeaders]
+  );
+
+  const fetchRepoPulls = useCallback(
+    async (owner, repo) => {
+      try {
+        const res = await fetch(
+          apiUrl(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls`),
+          { headers: authHeaders() }
+        );
+        if (!res.ok) return null;
+        return await res.json();
+      } catch {
+        return null;
+      }
+    },
+    [authHeaders]
+  );
+
+  const fetchPullDiff = useCallback(
+    async (owner, repo, number) => {
+      try {
+        const res = await fetch(
+          apiUrl(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/${encodeURIComponent(number)}/diff`),
+          { headers: authHeaders() }
+        );
+        const data = await res.json();
+        if (!res.ok) return { ok: false, error: data.error || 'Could not load diff' };
+        return { ok: true, ...data };
+      } catch {
+        return { ok: false, error: 'Failed to load diff from server' };
+      }
+    },
+    [authHeaders]
+  );
+
+  const commitFile = useCallback(
+    async (owner, name, { branch, path: filePath, content, message }) => {
+      const target = getRepo(owner, name);
+      if (target?.isLive) {
+        if (!authToken) {
+          return { ok: false, error: 'Please sign in first to commit changes.' };
+        }
+        try {
+          const res = await fetch(
+            apiUrl(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/files`),
+            {
+              method: 'PUT',
+              headers: { 'Content-Type': 'application/json', ...authHeaders() },
+              body: JSON.stringify({ branch, path: filePath, content, message }),
+            }
+          );
+          const data = await res.json();
+          if (!res.ok) {
+            return { ok: false, error: data.error || 'Commit failed' };
+          }
+          await refreshRepo(owner, name);
+          showToast(`Committed ${filePath} (${data.commit.commitHash})`);
+          return { ok: true, commit: data.commit };
+        } catch {
+          return { ok: false, error: 'Network error while committing file' };
+        }
+      }
+
+      // Local mock fallback
+      showToast(`Saved ${filePath} locally (sign in for bare Git commit)`, 'warning');
+      return {
+        ok: true,
+        commit: {
+          commitHash: Math.random().toString(16).slice(2, 9),
+          path: filePath,
+          branch,
+          message,
+        },
+      };
+    },
+    [authToken, authHeaders, refreshRepo, showToast, repos]
+  );
+
+  const createBranch = async (owner, name, branchName, fromBranch) => {
+    const clean = String(branchName || '').trim();
+    if (!clean) return { ok: false, error: 'Branch name is required' };
     const target = getRepo(owner, name);
-    if (target?.isLive && authToken) {
+    const source = fromBranch || target?.defaultBranch || 'main';
+    if (target?.isLive) {
+      if (!authToken) {
+        return { ok: false, error: 'Please sign in first to create branches.' };
+      }
       try {
         const res = await fetch(
           apiUrl(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/branches`),
           {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', ...authHeaders() },
-            body: JSON.stringify({ name: clean }),
+            body: JSON.stringify({ name: clean, fromBranch: source }),
           }
         );
-        if (res.ok) {
-          const data = await res.json();
-          setRepos((prev) =>
-            prev.map((r) => (r.owner === owner && r.name === name ? { ...r, branches: data.branches } : r))
-          );
-          showToast(`Created branch ${clean}`);
-          return;
+        const data = await res.json();
+        if (!res.ok) {
+          return { ok: false, error: data.error || 'Could not create branch' };
         }
+        setRepos((prev) =>
+          prev.map((r) => (r.owner === owner && r.name === name ? { ...r, branches: data.branches } : r))
+        );
+        showToast(`Created branch ${clean} from ${source}`);
+        return { ok: true, branch: data.branch, branches: data.branches };
       } catch {
-        // fallback below
+        return { ok: false, error: 'Network error while creating branch' };
       }
     }
 
+    const sanitized = clean.replace(/\s+/g, '-');
     setRepos((prev) =>
       prev.map((r) => {
         if (r.owner !== owner || r.name !== name) return r;
-        if (r.branches.some((b) => b.name === clean)) return r;
+        if (r.branches.some((b) => b.name === sanitized)) return r;
         return {
           ...r,
           branches: [
             ...r.branches,
             {
-              name: clean,
+              name: sanitized,
               isDefault: false,
               protected: false,
               lastCommitHash: r.branches[0]?.lastCommitHash || '8f3a21c',
-              lastCommitMsg: `branch created from ${r.defaultBranch}`,
+              lastCommitMsg: `branch created from ${source}`,
               author: currentUser.username,
               updated: 'just now',
               ahead: 0,
@@ -542,7 +657,8 @@ export function AppProvider({ children }) {
         };
       })
     );
-    showToast(`Created branch ${clean}`);
+    showToast(`Created branch ${sanitized}`);
+    return { ok: true, branch: { name: sanitized } };
   };
 
   const deleteBranch = (owner, name, branchName) => {
@@ -645,22 +761,48 @@ export function AppProvider({ children }) {
     );
   };
 
-  const createPullRequest = (owner, name, { title, description, sourceBranch, targetBranch, draft }) => {
-    let createdPr = null;
+  const createPullRequest = async (owner, name, { title, description, sourceBranch, targetBranch, draft }) => {
     const target = getRepo(owner, name);
-    if (target?.isLive && authToken) {
-      fetch(apiUrl(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/pulls`), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...authHeaders() },
-        body: JSON.stringify({ title, body: description, sourceBranch, targetBranch, draft }),
-      }).catch(() => {});
+    if (target?.isLive) {
+      if (!authToken) {
+        return { ok: false, error: 'Please sign in first to open pull requests.' };
+      }
+      try {
+        const res = await fetch(
+          apiUrl(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/pulls`),
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...authHeaders() },
+            body: JSON.stringify({ title, description, sourceBranch, targetBranch, draft }),
+          }
+        );
+        const data = await res.json();
+        if (!res.ok) {
+          return { ok: false, error: data.error || 'Could not create pull request' };
+        }
+        const createdPr = data.pullRequest;
+        setRepos((prev) =>
+          prev.map((r) =>
+            r.owner === owner && r.name === name
+              ? { ...r, pullRequests: [createdPr, ...r.pullRequests.filter((p) => p.id !== createdPr.id)] }
+              : r
+          )
+        );
+        showToast(`Created pull request #${createdPr.number || createdPr.id}`);
+        return { ok: true, pullRequest: createdPr };
+      } catch {
+        return { ok: false, error: 'Network error while creating pull request' };
+      }
     }
+
+    let createdPr = null;
     setRepos((prev) =>
       prev.map((r) => {
         if (r.owner !== owner || r.name !== name) return r;
         const maxId = r.pullRequests.reduce((m, p) => Math.max(m, p.id), 423);
         createdPr = {
           id: maxId + 1,
+          number: maxId + 1,
           title,
           description,
           status: draft ? 'draft' : 'open',
@@ -692,22 +834,65 @@ export function AppProvider({ children }) {
       })
     );
     showToast(`Created pull request #${createdPr?.id}`);
-    return createdPr;
+    return { ok: true, pullRequest: createdPr };
   };
 
-  const mergePullRequest = (owner, name, prId) => {
+  const mergePullRequest = async (owner, name, prNumber) => {
+    const target = getRepo(owner, name);
+    if (target?.isLive) {
+      if (!authToken) {
+        return { ok: false, error: 'Please sign in first to merge pull requests.' };
+      }
+      try {
+        const res = await fetch(
+          apiUrl(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/pulls/${encodeURIComponent(prNumber)}/merge`),
+          {
+            method: 'POST',
+            headers: authHeaders(),
+          }
+        );
+        const data = await res.json();
+        if (res.status === 409) {
+          showToast(data.message || data.error || 'Merge conflict detected', 'warning');
+          return {
+            ok: false,
+            merged: false,
+            conflict: Boolean(data.conflict),
+            message: data.message || data.error || 'Merge conflict detected. Resolve locally using the dev CLI.',
+          };
+        }
+        if (!res.ok) {
+          return { ok: false, merged: false, error: data.error || 'Merge failed' };
+        }
+        await refreshRepo(owner, name);
+        showToast(`Merged PR #${prNumber} (${data.commitHash})`);
+        return {
+          ok: true,
+          merged: true,
+          conflict: false,
+          commitHash: data.commitHash,
+          pullRequest: data.pullRequest,
+        };
+      } catch {
+        return { ok: false, merged: false, error: 'Network error while merging pull request' };
+      }
+    }
+
     setRepos((prev) =>
       prev.map((r) => {
         if (r.owner !== owner || r.name !== name) return r;
         return {
           ...r,
           pullRequests: r.pullRequests.map((pr) =>
-            pr.id === prId ? { ...pr, status: 'closed', merged: true } : pr
+            pr.id === prNumber
+              ? { ...pr, status: 'closed', merged: true, mergeCommitHash: 'm1e2r3g' }
+              : pr
           ),
         };
       })
     );
-    showToast(`Merged PR #${prId} into main`);
+    showToast(`Merged PR #${prNumber} into main`);
+    return { ok: true, merged: true, commitHash: 'm1e2r3g' };
   };
 
   const updateReviewStatus = (owner, name, prId, status) => {
@@ -903,10 +1088,14 @@ export function AppProvider({ children }) {
         register,
         logout,
         refreshRepos,
+        refreshRepo,
         fetchRepoTree,
         fetchRepoBlob,
         fetchRepoCommits,
         fetchRepoBranches,
+        fetchRepoPulls,
+        fetchPullDiff,
+        commitFile,
         currentUser,
         users,
         repos,

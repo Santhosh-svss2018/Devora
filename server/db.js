@@ -55,17 +55,41 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS pull_requests (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     repo_id INTEGER NOT NULL,
+    number INTEGER,
     author_id INTEGER NOT NULL,
     title TEXT NOT NULL,
+    description TEXT DEFAULT '',
     body TEXT DEFAULT '',
     source_branch TEXT NOT NULL,
     target_branch TEXT NOT NULL DEFAULT 'main',
     status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open', 'closed', 'draft', 'merged')),
+    merge_commit_hash TEXT,
     created_at TEXT DEFAULT (datetime('now')),
+    merged_at TEXT,
     FOREIGN KEY (repo_id) REFERENCES repositories(id) ON DELETE CASCADE,
     FOREIGN KEY (author_id) REFERENCES users(id) ON DELETE CASCADE
   );
 `);
+
+// Safe forward migrations for existing SQLite databases
+const prColumns = new Set(db.prepare('PRAGMA table_info(pull_requests)').all().map((c) => c.name));
+if (!prColumns.has('number')) {
+  db.exec('ALTER TABLE pull_requests ADD COLUMN number INTEGER');
+  db.exec('UPDATE pull_requests SET number = id WHERE number IS NULL');
+}
+if (!prColumns.has('description')) {
+  db.exec("ALTER TABLE pull_requests ADD COLUMN description TEXT DEFAULT ''");
+  db.exec("UPDATE pull_requests SET description = COALESCE(body, '') WHERE description = ''");
+}
+if (!prColumns.has('merge_commit_hash')) {
+  db.exec('ALTER TABLE pull_requests ADD COLUMN merge_commit_hash TEXT');
+}
+if (!prColumns.has('merged_at')) {
+  db.exec('ALTER TABLE pull_requests ADD COLUMN merged_at TEXT');
+}
+db.exec(
+  'CREATE UNIQUE INDEX IF NOT EXISTS idx_pull_requests_repo_number ON pull_requests(repo_id, number)'
+);
 
 export function ensureSeedUser() {
   const existing = db.prepare('SELECT * FROM users WHERE username = ?').get('elena-vance');

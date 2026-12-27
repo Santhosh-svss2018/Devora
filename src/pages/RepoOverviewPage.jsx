@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { Link, useLocation, useParams } from 'react-router-dom';
 import { gitCloneUrl } from '../api';
 import AppLayout from '../components/AppLayout';
 import Avatar from '../components/Avatar';
@@ -8,10 +8,20 @@ import { useApp } from '../context/AppContext';
 
 export default function RepoOverviewPage() {
   const { owner, repo: repoName } = useParams();
-  const { getRepo, repos, showToast, fetchRepoTree, fetchRepoBlob, fetchRepoCommits, fetchRepoBranches } = useApp();
+  const location = useLocation();
+  const {
+    getRepo,
+    repos,
+    showToast,
+    fetchRepoTree,
+    fetchRepoBlob,
+    fetchRepoCommits,
+    fetchRepoBranches,
+    createBranch,
+  } = useApp();
   const repo = getRepo(owner, repoName) || repos[0];
 
-  const [branch, setBranch] = useState(repo.defaultBranch);
+  const [branch, setBranch] = useState(location.state?.branch || repo.defaultBranch);
   const [cloneMode, setCloneMode] = useState('https');
   const [copied, setCopied] = useState(false);
   const [liveTree, setLiveTree] = useState(null);
@@ -19,9 +29,34 @@ export default function RepoOverviewPage() {
   const [liveBranches, setLiveBranches] = useState(null);
   const [liveReadme, setLiveReadme] = useState(null);
 
+  // New Branch modal state
+  const [showNewBranchModal, setShowNewBranchModal] = useState(false);
+  const [newBranchName, setNewBranchName] = useState('');
+  const [newBranchFrom, setNewBranchFrom] = useState(repo.defaultBranch);
+  const [branchError, setBranchError] = useState('');
+  const [creatingBranch, setCreatingBranch] = useState(false);
+
   useEffect(() => {
-    setBranch(repo.defaultBranch);
-  }, [repo.owner, repo.name, repo.defaultBranch]);
+    setBranch(location.state?.branch || repo.defaultBranch);
+    setNewBranchFrom(repo.defaultBranch);
+  }, [repo.owner, repo.name, repo.defaultBranch, location.state?.branch]);
+
+  const handleCreateBranch = async (e) => {
+    e.preventDefault();
+    setBranchError('');
+    setCreatingBranch(true);
+    const res = await createBranch(repo.owner, repo.name, newBranchName, newBranchFrom);
+    setCreatingBranch(false);
+    if (!res.ok) {
+      setBranchError(res.error || 'Could not create branch');
+      return;
+    }
+    const createdName = res.branch?.name || newBranchName.trim();
+    if (res.branches) setLiveBranches(res.branches);
+    setBranch(createdName);
+    setNewBranchName('');
+    setShowNewBranchModal(false);
+  };
 
   useEffect(() => {
     let active = true;
@@ -100,6 +135,19 @@ export default function RepoOverviewPage() {
                     ))}
                   </select>
                 </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setNewBranchFrom(branch);
+                    setBranchError('');
+                    setShowNewBranchModal(true);
+                  }}
+                  className="inline-flex items-center gap-xs px-sm py-1.5 rounded bg-light-surface-secondary dark:bg-dark-surface-secondary border border-light-outline dark:border-dark-outline font-label text-label-sm hover:border-light-primary dark:hover:border-dark-primary"
+                >
+                  <span className="material-symbols-outlined text-title-md">add</span>
+                  New branch
+                </button>
 
                 <Link
                   to={`${base}/branches`}
@@ -191,7 +239,10 @@ export default function RepoOverviewPage() {
                     <Link
                       key={item.name}
                       to={`${base}/code`}
-                      state={{ filePath: item.type === 'dir' ? item.children?.[0]?.path : item.path }}
+                      state={{
+                        branch,
+                        filePath: item.type === 'dir' ? item.children?.[0]?.path : item.path,
+                      }}
                       className="px-lg py-sm grid grid-cols-12 items-center gap-md hover:bg-light-surface-secondary dark:hover:bg-dark-surface-secondary transition-colors"
                     >
                       <div className="col-span-6 sm:col-span-4 flex items-center gap-sm min-w-0">
@@ -230,7 +281,7 @@ export default function RepoOverviewPage() {
                 </span>
                 <Link
                   to={`${base}/code`}
-                  state={{ filePath: 'README.md' }}
+                  state={{ branch, filePath: 'README.md' }}
                   className="font-label text-label-sm text-light-primary dark:text-dark-primary hover:underline"
                 >
                   Open in Code Explorer
@@ -322,6 +373,81 @@ export default function RepoOverviewPage() {
           </aside>
         </div>
       </div>
+
+      {/* New Branch Modal */}
+      {showNewBranchModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-lg"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Create new branch"
+          onClick={() => setShowNewBranchModal(false)}
+        >
+          <form
+            onSubmit={handleCreateBranch}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md bg-light-surface-card dark:bg-dark-surface-card border border-light-outline dark:border-dark-outline rounded-lg p-xl flex flex-col gap-md shadow-2xl"
+          >
+            <div className="flex items-center justify-between">
+              <h2 className="font-headline text-headline-sm">Create a new branch</h2>
+              <button
+                type="button"
+                onClick={() => setShowNewBranchModal(false)}
+                aria-label="Close modal"
+                className="text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-dark-on-surface"
+              >
+                <span className="material-symbols-outlined">close</span>
+              </button>
+            </div>
+            {branchError && (
+              <div className="p-sm rounded bg-light-danger-subtle dark:bg-dark-danger-subtle border border-light-danger dark:border-dark-danger text-light-danger dark:text-dark-danger font-body text-body-sm">
+                {branchError}
+              </div>
+            )}
+            <label className="flex flex-col gap-xs">
+              <span className="font-label text-label-md">Branch name</span>
+              <input
+                type="text"
+                required
+                value={newBranchName}
+                onChange={(e) => setNewBranchName(e.target.value)}
+                placeholder="feat/my-feature"
+                className="px-md py-sm rounded bg-light-surface dark:bg-dark-surface-sidebar border border-light-outline dark:border-dark-outline font-code text-code-md focus:ring-0 focus:border-light-primary dark:focus:border-dark-primary"
+              />
+            </label>
+            <label className="flex flex-col gap-xs">
+              <span className="font-label text-label-md">Source branch</span>
+              <select
+                value={newBranchFrom}
+                onChange={(e) => setNewBranchFrom(e.target.value)}
+                className="px-md py-sm rounded bg-light-surface dark:bg-dark-surface-sidebar border border-light-outline dark:border-dark-outline font-code text-code-sm focus:ring-0"
+              >
+                {displayedBranches.map((b) => (
+                  <option key={b.name} value={b.name}>
+                    {b.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <div className="flex justify-end gap-sm pt-sm border-t border-light-outline dark:border-dark-outline">
+              <button
+                type="button"
+                onClick={() => setShowNewBranchModal(false)}
+                className="px-md py-sm rounded border border-light-outline dark:border-dark-outline font-label text-label-md"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={creatingBranch}
+                className="px-lg py-sm rounded bg-light-success dark:bg-dark-success text-light-on-success dark:text-dark-on-success font-label text-label-md hover:opacity-90 disabled:opacity-60"
+              >
+                {creatingBranch ? 'Creating...' : 'Create branch'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </AppLayout>
   );
 }

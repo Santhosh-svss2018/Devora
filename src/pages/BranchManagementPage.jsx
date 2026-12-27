@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import AppLayout from '../components/AppLayout';
 import RepoHeader from '../components/RepoHeader';
@@ -6,20 +6,54 @@ import { useApp } from '../context/AppContext';
 
 export default function BranchManagementPage() {
   const { owner, repo: repoName } = useParams();
-  const { getRepo, repos, createBranch, deleteBranch } = useApp();
+  const { getRepo, repos, createBranch, deleteBranch, fetchRepoBranches } = useApp();
   const navigate = useNavigate();
   const repo = getRepo(owner, repoName) || repos[0];
   const base = `/${repo.owner}/${repo.name}`;
 
+  const [liveBranches, setLiveBranches] = useState(null);
   const [showNew, setShowNew] = useState(false);
   const [branchName, setBranchName] = useState('');
+  const [fromBranch, setFromBranch] = useState(repo.defaultBranch);
+  const [error, setError] = useState('');
+  const [submitting, setSubmitting] = useState(false);
 
-  const handleCreate = (e) => {
+  useEffect(() => {
+    setFromBranch(repo.defaultBranch);
+  }, [repo.owner, repo.name, repo.defaultBranch]);
+
+  useEffect(() => {
+    let active = true;
+    if (!repo.isLive) {
+      setLiveBranches(null);
+      return;
+    }
+    fetchRepoBranches(repo.owner, repo.name).then((res) => {
+      if (active && res?.branches) setLiveBranches(res.branches);
+    });
+    return () => {
+      active = false;
+    };
+  }, [repo.isLive, repo.owner, repo.name, fetchRepoBranches]);
+
+  const displayedBranches = liveBranches ?? repo.branches;
+
+  const handleCreate = async (e) => {
     e.preventDefault();
     if (!branchName.trim()) return;
-    createBranch(repo.owner, repo.name, branchName);
+    setError('');
+    setSubmitting(true);
+    const res = await createBranch(repo.owner, repo.name, branchName, fromBranch);
+    setSubmitting(false);
+    if (!res.ok) {
+      setError(res.error || 'Could not create branch');
+      return;
+    }
+    if (res.branches) setLiveBranches(res.branches);
+    const createdName = res.branch?.name || branchName.trim();
     setBranchName('');
     setShowNew(false);
+    navigate(base, { state: { branch: createdName } });
   };
 
   return (
@@ -55,32 +89,57 @@ export default function BranchManagementPage() {
         {showNew && (
           <form
             onSubmit={handleCreate}
-            className="bg-light-surface-card dark:bg-dark-surface-card border border-light-primary dark:border-dark-primary rounded-md p-lg flex flex-wrap items-end gap-md"
+            className="bg-light-surface-card dark:bg-dark-surface-card border border-light-primary dark:border-dark-primary rounded-md p-lg flex flex-col gap-md"
           >
-            <label className="flex-1 min-w-[220px] flex flex-col gap-xs">
-              <span className="font-label text-label-md">New branch name (from {repo.defaultBranch})</span>
-              <input
-                type="text"
-                required
-                value={branchName}
-                onChange={(e) => setBranchName(e.target.value)}
-                placeholder="feat/my-new-feature"
-                className="px-md py-sm rounded bg-light-surface dark:bg-dark-surface-sidebar border border-light-outline dark:border-dark-outline font-code text-code-md focus:ring-0 focus:border-light-primary dark:focus:border-dark-primary"
-              />
-            </label>
-            <button
-              type="submit"
-              className="px-lg py-sm rounded bg-light-success dark:bg-dark-success text-light-on-success dark:text-dark-on-success font-label text-label-md"
-            >
-              Create branch
-            </button>
-            <button
-              type="button"
-              onClick={() => setShowNew(false)}
-              className="px-md py-sm rounded border border-light-outline dark:border-dark-outline font-label text-label-md"
-            >
-              Cancel
-            </button>
+            {error && (
+              <div className="p-sm rounded bg-light-danger-subtle dark:bg-dark-danger-subtle border border-light-danger dark:border-dark-danger text-light-danger dark:text-dark-danger font-body text-body-sm">
+                {error}
+              </div>
+            )}
+            <div className="flex flex-wrap items-end gap-md">
+              <label className="flex-1 min-w-[220px] flex flex-col gap-xs">
+                <span className="font-label text-label-md">New branch name</span>
+                <input
+                  type="text"
+                  required
+                  value={branchName}
+                  onChange={(e) => setBranchName(e.target.value)}
+                  placeholder="feat/my-new-feature"
+                  className="px-md py-sm rounded bg-light-surface dark:bg-dark-surface-sidebar border border-light-outline dark:border-dark-outline font-code text-code-md focus:ring-0 focus:border-light-primary dark:focus:border-dark-primary"
+                />
+              </label>
+              <label className="min-w-[180px] flex flex-col gap-xs">
+                <span className="font-label text-label-md">Source branch</span>
+                <select
+                  value={fromBranch}
+                  onChange={(e) => setFromBranch(e.target.value)}
+                  className="px-md py-sm rounded bg-light-surface dark:bg-dark-surface-sidebar border border-light-outline dark:border-dark-outline font-code text-code-sm focus:ring-0"
+                >
+                  {displayedBranches.map((b) => (
+                    <option key={b.name} value={b.name}>
+                      {b.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <button
+                type="submit"
+                disabled={submitting}
+                className="px-lg py-sm rounded bg-light-success dark:bg-dark-success text-light-on-success dark:text-dark-on-success font-label text-label-md hover:opacity-90 disabled:opacity-60"
+              >
+                {submitting ? 'Creating...' : 'Create branch'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setError('');
+                  setShowNew(false);
+                }}
+                className="px-md py-sm rounded border border-light-outline dark:border-dark-outline font-label text-label-md"
+              >
+                Cancel
+              </button>
+            </div>
           </form>
         )}
 
@@ -89,7 +148,7 @@ export default function BranchManagementPage() {
           <div className="flex items-center justify-between">
             <h3 className="font-title text-title-md">Branch &amp; merge graph</h3>
             <span className="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums">
-              Live topology across {repo.branches.length} active refs
+              Live topology across {displayedBranches.length} active refs
             </span>
           </div>
           <div className="overflow-x-auto">
@@ -152,7 +211,7 @@ export default function BranchManagementPage() {
               </tr>
             </thead>
             <tbody className="divide-y divide-light-outline dark:divide-dark-outline">
-              {repo.branches.map((b) => (
+              {displayedBranches.map((b) => (
                 <tr key={b.name} className="hover:bg-light-surface-secondary/50 dark:hover:bg-dark-surface-secondary/40">
                   <td className="px-lg py-md whitespace-nowrap">
                     <div className="flex items-center gap-sm">
